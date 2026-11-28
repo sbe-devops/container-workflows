@@ -170,7 +170,7 @@ jobs:
     outputs:
       image_tag: ${{ steps.final_tag.outputs.image_tag }}
       image_digest: ${{ steps.push.outputs.digest }}
-      tested_manifest: ${{ fromJSON(steps.build.outputs.metadata)['containerimage.digest'] }}
+      tested_manifest: ${{ steps.tested.outputs.manifest }}
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
     steps:
@@ -270,7 +270,12 @@ jobs:
       # calls at once (the gateway and its bridge) on the default scope: each overwrote the other's cache,
       # the push build missed it, and the pushed image differed from the tested one. The scope is a hash of
       # the repository, Dockerfile and context, so no caller-typed text reaches the cache flags.
-      - name: Cache scope
+      #
+      # And every build is REPRODUCIBLE without the cache (v0.13.2, TOOLING's measurement, re-measured here):
+      # a cache miss re-runs steps, and new file mtimes and a new config `created` give a new manifest even
+      # for identical bytes. SOURCE_DATE_EPOCH (the checked-out commit's time, the same in both jobs) plus
+      # `rewrite-timestamp=true` on every image output makes two COLD builds give one manifest.
+      - name: Cache scope and build epoch
         id: cache
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -281,21 +286,48 @@ jobs:
           h="$(printf '%s\n%s\n%s\n' "$REPO_URL" "$DOCKERFILE" "$CONTEXT" | sha256sum | cut -c1-16)"
           echo "scope=docker-release-${h}" >> "$GITHUB_OUTPUT"
           echo "build cache scope: docker-release-${h}"
+          epoch="$(git -C "$CONTEXT" log -1 --format=%ct)"
+          [[ "$epoch" =~ ^[0-9]{1,12}$ ]] || { echo "::error::no commit time for the build context ('$epoch')"; exit 1; }
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH: ${epoch} ($(git -C "$CONTEXT" log -1 --format=%H))"
 
       - name: Build (load for testing)
         id: build
         uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.cache.outputs.epoch }}
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile }}
-          load: true
           push: false
           pull: ${{ inputs.pull }}
-          tags: ${{ env.TEST_IMAGE }}
+          # Two outputs of ONE build (v0.13.2): the docker image every test below runs, and an OCI archive
+          # whose linux/arm64 manifest is "the tested manifest". The docker exporter's own digest is NOT
+          # reproducible (measured: two cold builds, two digests, neither the registry's); the OCI one is
+          # (two cold builds and a cold registry push: one manifest).
+          outputs: |
+            type=docker,name=${{ env.TEST_IMAGE }},rewrite-timestamp=true
+            type=oci,dest=${{ runner.temp }}/tested.oci.tar,rewrite-timestamp=true
           build-args: ${{ inputs.build_args }}
           platforms: linux/arm64
           cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
           cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
+
+      - name: The tested manifest
+        id: tested
+        env:
+          OCI: ${{ runner.temp }}/tested.oci.tar
+        run: |
+          set -euo pipefail
+          idx="$(tar -xOf "$OCI" index.json | jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else error("expected one manifest in index.json") end')"
+          [[ "$idx" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest in the OCI archive ('$idx')"; exit 1; }
+          m="$(tar -xOf "$OCI" "blobs/sha256/${idx#sha256:}" | jq -r --arg self "$idx" '
+            if .manifests then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest]
+            else [$self] end | if length == 1 then .[0] else error("expected one linux/arm64 manifest, found \(length)") end')"
+          [[ "$m" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no linux/arm64 manifest in the OCI archive ('$m')"; exit 1; }
+          echo "manifest=${m}" >> "$GITHUB_OUTPUT"
+          echo "tested linux/arm64 manifest: ${m}"
+          rm -f "$OCI"
 
       - name: Extract runtime version
         if: inputs.version_extract_command != ''
@@ -411,6 +443,8 @@ jobs:
         if: (inputs.push) && inputs.verify_command == ''
         id: push
         uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.cache.outputs.epoch }}
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile }}
@@ -420,22 +454,22 @@ jobs:
           pull: ${{ inputs.pull }}
           # BY DIGEST, NO TAG (v0.13.2): the release tag is added only after the tested-manifest check,
           # the signature and the attestation (`Tag the release`). A refused image is never tagged.
-          outputs: type=image,name=${{ inputs.ecr_repository_url }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ inputs.ecr_repository_url }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
           build-args: ${{ inputs.build_args }}
           platforms: linux/arm64
           cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
           cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
 
-      # The push is a SECOND build. It equals the tested build only on a full cache hit with
-      # an unmoved base. Before anything is signed, check that the pushed linux/arm64
-      # manifest IS the one that was tested, scanned and verified: equal manifest digests
-      # mean the same config and layers. (buildx 0.30's metadata carries containerimage.digest
-      # and .descriptor, not a config digest: measured, #22.)
+      # The push is a SECOND build. Since v0.13.2 it is reproducible (SOURCE_DATE_EPOCH +
+      # rewrite-timestamp), so it equals the tested build even on a cache miss, as long as the base
+      # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
+      # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
+      # equal manifest digests mean the same config and layers.
       - name: The pushed image is the tested image
         if: (inputs.push) && inputs.verify_command == ''
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
-          TESTED: ${{ fromJSON(steps.build.outputs.metadata)['containerimage.digest'] }}
+          TESTED: ${{ steps.tested.outputs.manifest }}
           PUSHED: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
@@ -646,7 +680,12 @@ jobs:
       # calls at once (the gateway and its bridge) on the default scope: each overwrote the other's cache,
       # the push build missed it, and the pushed image differed from the tested one. The scope is a hash of
       # the repository, Dockerfile and context, so no caller-typed text reaches the cache flags.
-      - name: Cache scope
+      #
+      # And every build is REPRODUCIBLE without the cache (v0.13.2, TOOLING's measurement, re-measured here):
+      # a cache miss re-runs steps, and new file mtimes and a new config `created` give a new manifest even
+      # for identical bytes. SOURCE_DATE_EPOCH (the checked-out commit's time, the same in both jobs) plus
+      # `rewrite-timestamp=true` on every image output makes two COLD builds give one manifest.
+      - name: Cache scope and build epoch
         id: cache
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -657,11 +696,17 @@ jobs:
           h="$(printf '%s\n%s\n%s\n' "$REPO_URL" "$DOCKERFILE" "$CONTEXT" | sha256sum | cut -c1-16)"
           echo "scope=docker-release-${h}" >> "$GITHUB_OUTPUT"
           echo "build cache scope: docker-release-${h}"
+          epoch="$(git -C "$CONTEXT" log -1 --format=%ct)"
+          [[ "$epoch" =~ ^[0-9]{1,12}$ ]] || { echo "::error::no commit time for the build context ('$epoch')"; exit 1; }
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH: ${epoch} ($(git -C "$CONTEXT" log -1 --format=%H))"
 
       - name: Push to ECR
         if: inputs.push
         id: push
         uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.cache.outputs.epoch }}
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile }}
@@ -671,17 +716,17 @@ jobs:
           pull: ${{ inputs.pull }}
           # BY DIGEST, NO TAG (v0.13.2): the release tag is added only after the tested-manifest check,
           # the signature and the attestation (`Tag the release`). A refused image is never tagged.
-          outputs: type=image,name=${{ inputs.ecr_repository_url }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ inputs.ecr_repository_url }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
           build-args: ${{ inputs.build_args }}
           platforms: linux/arm64
           cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
           cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
 
-      # The push is a SECOND build. It equals the tested build only on a full cache hit with
-      # an unmoved base. Before anything is signed, check that the pushed linux/arm64
-      # manifest IS the one that was tested, scanned and verified: equal manifest digests
-      # mean the same config and layers. (buildx 0.30's metadata carries containerimage.digest
-      # and .descriptor, not a config digest: measured, #22.)
+      # The push is a SECOND build. Since v0.13.2 it is reproducible (SOURCE_DATE_EPOCH +
+      # rewrite-timestamp), so it equals the tested build even on a cache miss, as long as the base
+      # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
+      # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
+      # equal manifest digests mean the same config and layers.
       - name: The pushed image is the tested image
         if: inputs.push
         env:
