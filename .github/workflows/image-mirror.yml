@@ -188,8 +188,13 @@ jobs:
       # repositories are IMMUTABLE (only `latest` is exempt), so a second copy, or a second cosign signature
       # appended to an existing `sha256-<digest>.sig` tag, would be refused and block the caller's render.
       # So: the tag already at the upstream digest skips the copy; an existing .sig / .att tag skips the
-      # signature / attestation (a run that copied but didn't sign still signs on the retry); the tag at
-      # ANOTHER digest stops (an upstream tag moved, and an immutable tag can't follow it).
+      # signature / attestation only when it VERIFIES against THIS workflow's identity (PROOF on #30: a stray or
+      # foreign `.sig` must not stand in for ours), so a run that copied but didn't sign still signs on the retry;
+      # the tag at ANOTHER digest stops (an upstream tag moved, and an immutable tag can't follow it).
+      - name: Install cosign (to verify an existing signature)
+        if: inputs.push
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+
       - name: Already mirrored?
         if: inputs.push
         id: present
@@ -218,15 +223,22 @@ jobs:
             echo "::error::${TARGET_REF} already holds ${have}, but ${SOURCE_IMAGE} is now ${src}: the upstream tag moved, and an immutable tag can't follow it. Mirror a new tag."
             exit 1
           fi
-          sig="$(lookup "${REPO_URL}:sha256-${src#sha256:}.sig")"
-          att="$(lookup "${REPO_URL}:sha256-${src#sha256:}.att")"
+          # OUR signature: keyless, by image-mirror.yml at a released tag of container-workflows, issued to GitHub
+          # Actions. Anything else (no signature, someone else's, a branch build's) counts as unsigned.
+          id_re='^https://github\.com/sbe-devops/container-workflows/\.github/workflows/image-mirror\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'
+          issuer=https://token.actions.githubusercontent.com
+          signed=false attested=false
+          if cosign verify --certificate-identity-regexp "$id_re" --certificate-oidc-issuer "$issuer" \
+              "${REPO_URL}@${src}" >/dev/null 2>&1; then signed=true; fi
+          if cosign verify-attestation --type cyclonedx --certificate-identity-regexp "$id_re" \
+              --certificate-oidc-issuer "$issuer" "${REPO_URL}@${src}" >/dev/null 2>&1; then attested=true; fi
           {
             echo "present=true"
             echo "digest=${src}"
-            echo "signed=$([ -n "$sig" ] && echo true || echo false)"
-            echo "attested=$([ -n "$att" ] && echo true || echo false)"
+            echo "signed=${signed}"
+            echo "attested=${attested}"
           } >> "$GITHUB_OUTPUT"
-          echo "✓ already mirrored: ${TARGET_REF} = ${src} (signature: $([ -n "$sig" ] && echo present || echo MISSING, signing), attestation: $([ -n "$att" ] && echo present || echo MISSING, attesting))"
+          echo "✓ already mirrored: ${TARGET_REF} = ${src} (our signature: $([ "$signed" = true ] && echo verifies || echo 'none that verifies, signing'), our SBOM attestation: $([ "$attested" = true ] && echo verifies || echo 'none that verifies, attesting'))"
 
       - name: Copy image (all platforms)
         if: inputs.push && steps.present.outputs.present != 'true'
