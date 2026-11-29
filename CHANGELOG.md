@@ -15,7 +15,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
   - **Fails on:** a tag-only or bare image, an unmapped repository, a banned digest, a missing signature, the wrong identity or issuer, a missing CycloneDX attestation, a path matching nothing, and zero images.
   - **Output:** `verified` is `"true"` only on success. A deploy gates on it, because a skipped job counts as a passing check.
   - **cosign** is v3.1.4, pinned by sha256, and the **signature layout is explicit**: `--new-bundle-format=false --experimental-oci11=false`, because SBE signs with cosign v2.5.2's legacy `.sig`/`.att` tags. A GitHub identity's shape is checked before any credential. **Permissions:** `id-token: write` and `contents: read` only.
-  - **Tests:** `tests/verify-signatures.sh` (26 cases on the workflow's own step bytes, with a stub cosign that refuses any call not pinned exactly) and `tests/mutate-verify-signatures.sh` (14/14 killed).
+  - **Tests:** `tests/verify-signatures.sh` (34 cases on the workflow's own step bytes, with a stub cosign that refuses any call not pinned exactly) and `tests/mutate-verify-signatures.sh` (16/16 killed).
 
 ### Security
 

@@ -148,18 +148,26 @@ jobs:
           if errors:
               sys.exit(1)
 
-          # Every `image:` value must be a digest reference; every digest reference anywhere is collected.
-          # Line-based, so it needs no YAML library and also reads JSON and Helm-rendered text.
-          IMAGE_KEY = re.compile(r"""^\s*(?:-\s+)?["']?image["']?\s*:\s*["']?([^"'\s#]+)""")
+          # Every `image` key's value must be a digest reference; every digest reference anywhere is collected.
+          # 🔴 The key is found ANYWHERE in the file text, in any style, never only at a line start (PROOF r1 on #31:
+          #    flow YAML `[{name: x, image: "nginx:1.27"}]`, compact JSON `{"image":"nginx:1.27"}` and a value on
+          #    the NEXT line all slipped past a line-anchored match). The value may follow on later lines; an empty
+          #    one (`image: ""`, or a key with nothing after it) is refused. No YAML library: it also reads JSON and
+          #    Helm-rendered text, and anything it can't read as a reference FAILS (an alias, a template, a typo).
+          IMAGE_KEY = re.compile(r"""(?<![\w.-])(["']?)image\1[ \t]*:(?!:)\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s,}\]#"'][^\s,}\]#]*))?""")
           ANY_DIGEST_REF = re.compile(r"(?<![\w./:-])(" + REPO.pattern + r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64})")
           found = {}
           for f in sorted(set(files)):
-              for n, line in enumerate(open(f, encoding="utf-8", errors="replace"), 1):
-                  m = IMAGE_KEY.match(line)
-                  if m:
-                      r = REF.fullmatch(m.group(1))
-                      if not r or not r.group("digest"):
-                          err(f"{f}:{n}: image '{m.group(1)}' is not pinned by digest (a tag can move; pin repository@sha256:...)")
+              text = open(f, encoding="utf-8", errors="replace").read()
+              for m in IMAGE_KEY.finditer(text):
+                  n = text.count("\n", 0, m.start()) + 1
+                  val = next((g for g in m.groups()[1:] if g is not None), "")
+                  if not val:
+                      err(f"{f}:{n}: an image key with an empty value"); continue
+                  r = REF.fullmatch(val)
+                  if not r or not r.group("digest"):
+                      err(f"{f}:{n}: image '{val}' is not pinned by digest (a tag can move; pin repository@sha256:...)")
+              for n, line in enumerate(text.splitlines(), 1):
                   for ref in ANY_DIGEST_REF.findall(line):
                       r = REF.fullmatch(ref)
                       if r and r.group("digest"):

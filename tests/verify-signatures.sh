@@ -161,6 +161,29 @@ expect_fail "tag, not digest: an image: by tag only" "image '$R1:v26.11.2' is no
 fixture "$tmp/repo"; printf '%s\n' "      containers:" "        - image: nginx" >> "$tmp/repo/rendered/app/deploy.yaml"
 expect_fail "a bare short name (no registry, no digest)" "image 'nginx' is not pinned by digest"
 
+# PROOF r1 on #31: the image key in any style, anywhere on a line, or with its value on the next line.
+fixture "$tmp/repo"; printf '%s\n' '        initContainers: [{name: x, image: "nginx:1.27"}]' >> "$tmp/repo/rendered/app/deploy.yaml"
+expect_fail "flow YAML: [{name: x, image: \"nginx:1.27\"}]" "image 'nginx:1.27' is not pinned by digest"
+fixture "$tmp/repo"; printf '%s\n' '{"kind":"Pod","spec":{"containers":[{"name":"x","image":"nginx:1.27"}]}}' > "$tmp/repo/rendered/app/pod.json"
+expect_fail "compact JSON: {\"image\":\"nginx:1.27\"}" "rendered/app/pod.json:1: image 'nginx:1.27' is not pinned by digest"
+fixture "$tmp/repo"; printf '%s\n' "        - name: y" "          image:" "            nginx:1.27" >> "$tmp/repo/rendered/app/deploy.yaml"
+expect_fail "the value on the NEXT line" "image 'nginx:1.27' is not pinned by digest"
+fixture "$tmp/repo"; printf '%s\n' "        - name: y" '          image: ""' >> "$tmp/repo/rendered/app/deploy.yaml"
+expect_fail "an empty quoted value" "an image key with an empty value"
+fixture "$tmp/repo"; printf '%s' "        - name: y
+          image:" >> "$tmp/repo/rendered/app/deploy.yaml"
+expect_fail "an image key with nothing after it (end of file)" "an image key with an empty value"
+fixture "$tmp/repo"; printf '%s\n' "        - name: y" "          image: *base" >> "$tmp/repo/rendered/app/deploy.yaml"
+expect_fail "a YAML alias as the value (unreadable, so refused)" "image '*base' is not pinned by digest"
+# ...and the scan does not over-reach: these keys are not 'image'.
+fixture "$tmp/repo"; printf '%s\n' "          imagePullPolicy: Always" "          baseimage: nginx" "          image_tag: v1" >> "$tmp/repo/rendered/app/deploy.yaml"
+if run_gate "$tmp/repo" && grep -qx 'verified=true' "$tmp/gh_out"; then
+  ok "imagePullPolicy / baseimage / image_tag are not the image key (the control still passes)"
+else bad "near-miss keys" "$(cat "$tmp/out")"; fi
+# A digest-pinned image in flow style is FOUND (not just tolerated): an unsigned one fails.
+fixture "$tmp/repo"; printf '%s\n' "        sidecars: [{name: s, image: \"$R1@$D3\"}]" >> "$tmp/repo/rendered/app/deploy.yaml"
+expect_fail "a digest image in flow style is collected and verified" "$R1@$D3 does not verify"
+
 echo "── inputs that are refused before anything runs ─────────────────────────────────"
 fixture "$tmp/repo"; PATHS="rendered/missing/*.yaml" expect_fail "a paths entry that matches no file" "matches no file"
 fixture "$tmp/repo"; PATHS="../outside/*.yaml" expect_fail "a path leaving the repository" "must be relative and inside the repository"
