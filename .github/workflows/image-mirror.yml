@@ -105,7 +105,7 @@ jobs:
       contents: read
     outputs:
       image_ref: ${{ steps.target.outputs.image_ref }}
-      digest: ${{ steps.copy.outputs.digest }}
+      digest: ${{ steps.copy.outputs.digest || steps.present.outputs.digest }}
     steps:
       - name: Resolve destination tag
         id: target
@@ -184,8 +184,64 @@ jobs:
         with:
           version: ${{ steps.crane_version.outputs.version }}
 
-      - name: Copy image (all platforms)
+      # IDEMPOTENT (v0.13.3). A deploy re-runs this for the tag a cluster already runs, and the leader's
+      # repositories are IMMUTABLE (only `latest` is exempt), so a second copy, or a second cosign signature
+      # appended to an existing `sha256-<digest>.sig` tag, would be refused and block the caller's render.
+      # So: the tag already at the upstream digest skips the copy; an existing .sig / .att tag skips the
+      # signature / attestation only when it VERIFIES against THIS workflow's identity (PROOF on #30: a stray or
+      # foreign `.sig` must not stand in for ours), so a run that copied but didn't sign still signs on the retry;
+      # the tag at ANOTHER digest stops (an upstream tag moved, and an immutable tag can't follow it).
+      - name: Install cosign (to verify an existing signature)
         if: inputs.push
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+
+      - name: Already mirrored?
+        if: inputs.push
+        id: present
+        env:
+          SOURCE_IMAGE: ${{ inputs.source_image }}
+          TARGET_REF: ${{ steps.target.outputs.image_ref }}
+          REPO_URL: ${{ inputs.ecr_repository_url }}
+        run: |
+          set -euo pipefail
+          # absent: "" if the ref doesn't exist, the digest if it does; any other error stops (fail closed).
+          lookup() {
+            local out
+            if out="$(crane digest "$1" 2>&1)"; then echo "$out"; return 0; fi
+            if grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|ImageNotFound' <<<"$out"; then echo ""; return 0; fi
+            echo "::error::cannot read $1: $out" >&2; return 1
+          }
+          src="$(crane digest "$SOURCE_IMAGE")"
+          [[ "$src" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $SOURCE_IMAGE ('$src')"; exit 1; }
+          have="$(lookup "$TARGET_REF")"
+          if [ -z "$have" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "not mirrored yet: ${TARGET_REF}"
+            exit 0
+          fi
+          if [ "$have" != "$src" ]; then
+            echo "::error::${TARGET_REF} already holds ${have}, but ${SOURCE_IMAGE} is now ${src}: the upstream tag moved, and an immutable tag can't follow it. Mirror a new tag."
+            exit 1
+          fi
+          # OUR signature: keyless, by image-mirror.yml at a released tag of container-workflows, issued to GitHub
+          # Actions. Anything else (no signature, someone else's, a branch build's) counts as unsigned.
+          id_re='^https://github\.com/sbe-devops/container-workflows/\.github/workflows/image-mirror\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'
+          issuer=https://token.actions.githubusercontent.com
+          signed=false attested=false
+          if cosign verify --certificate-identity-regexp "$id_re" --certificate-oidc-issuer "$issuer" \
+              "${REPO_URL}@${src}" >/dev/null 2>&1; then signed=true; fi
+          if cosign verify-attestation --type cyclonedx --certificate-identity-regexp "$id_re" \
+              --certificate-oidc-issuer "$issuer" "${REPO_URL}@${src}" >/dev/null 2>&1; then attested=true; fi
+          {
+            echo "present=true"
+            echo "digest=${src}"
+            echo "signed=${signed}"
+            echo "attested=${attested}"
+          } >> "$GITHUB_OUTPUT"
+          echo "✓ already mirrored: ${TARGET_REF} = ${src} (our signature: $([ "$signed" = true ] && echo verifies || echo 'none that verifies, signing'), our SBOM attestation: $([ "$attested" = true ] && echo verifies || echo 'none that verifies, attesting'))"
+
+      - name: Copy image (all platforms)
+        if: inputs.push && steps.present.outputs.present != 'true'
         id: copy
         env:
           SOURCE_IMAGE: ${{ inputs.source_image }}
@@ -213,21 +269,21 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Generate SBOM
-        if: inputs.push && inputs.sbom
+        if: inputs.push && inputs.sbom && steps.present.outputs.attested != 'true'
         id: sbom
         uses: sbe-devops/security-actions/.github/actions/sbom@v0.4.1
         with:
           image-ref: ${{ steps.target.outputs.image_ref }}
 
       - name: Sign image
-        if: inputs.push && inputs.sign
+        if: inputs.push && inputs.sign && steps.present.outputs.signed != 'true'
         uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
         with:
-          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.copy.outputs.digest }}
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.copy.outputs.digest || steps.present.outputs.digest }}
 
       - name: Attest SBOM
-        if: inputs.push && inputs.sbom
+        if: inputs.push && inputs.sbom && steps.present.outputs.attested != 'true'
         uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
         with:
-          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.copy.outputs.digest }}
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.copy.outputs.digest || steps.present.outputs.digest }}
           sbom-file: ${{ steps.sbom.outputs.sbom-file }}
