@@ -1,0 +1,248 @@
+name: Verify image signatures
+
+# A deploy gate: every image the caller's RENDERED manifests reference must be pinned by digest, signed
+# by the exact identity the caller's committed signer map names, carry a CycloneDX SBOM attestation from
+# that same identity, and not be on the caller's banned list. Anything else fails the job.
+# (Eric, 2026-11-29: "build it"; FB CE-2026-11-29-12: "SBE owns it, FB calls it".)
+#
+# 🔴 A SKIPPED JOB IS A PASSING CHECK. GitHub counts a skipped job as success for a required status
+#    check, so this workflow cannot protect a caller who puts `if:` on the job that calls it. Two rules
+#    for callers (README): never condition the calling job, and make the deploy job need this one AND
+#    require `needs.<job>.outputs.verified == 'true'`: a skipped or failed verify leaves that output
+#    empty, so the deploy refuses.
+#
+# ECR access: the job assumes the caller's `role_arn` through GitHub OIDC (read-only ECR in the target
+# account). The token's `job_workflow_ref` claim is
+#   sbe-devops/container-workflows/.github/workflows/verify-signatures.yml@refs/tags/<tag>
+# so the role's trust can pin to exactly this workflow at a release tag (README, "Trust").
+
+on:
+  workflow_call:
+    inputs:
+      signer_map:
+        description: >-
+          Path, in the caller's repository, of a committed JSON file: {"<registry>/<repository>":
+          {"issuer": "<OIDC issuer URL>", "identities": ["<exact certificate identity>", ...]}}. Keys
+          are image repositories without a tag or digest. Identities are matched EXACTLY
+          (cosign --certificate-identity, never -regexp); any listed identity may have signed.
+        required: true
+        type: string
+      paths:
+        description: >-
+          Newline-separated paths or globs (Python glob, ** allowed), in the caller's repository, of the
+          rendered manifests to scan. Each must match at least one file.
+        required: true
+        type: string
+      banned_digests:
+        description: Newline-separated sha256:<64 hex> digests that must never deploy, whatever signed them.
+        required: false
+        type: string
+        default: ""
+      role_arn:
+        description: IAM role to assume via OIDC for ECR read access to the images' registries.
+        required: true
+        type: string
+      aws_region:
+        description: AWS region of the ECR registries.
+        required: false
+        type: string
+        default: us-east-1
+    outputs:
+      verified:
+        description: '"true" only when every image verified. Empty when the job failed or was skipped: gate a deploy on == ''true''.'
+        value: ${{ jobs.verify.outputs.verified }}
+      images:
+        description: JSON array of the verified references (repository@sha256:...).
+        value: ${{ jobs.verify.outputs.images }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify image signatures
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+      images: ${{ steps.find.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Before any credential: read the map, the banned list and the manifests, and fail on anything
+      # that isn't a digest-pinned, mapped, unbanned image. Writes images.json for the verify step.
+      - name: Find the images (digest-pinned, mapped, not banned)
+        id: find
+        env:
+          SIGNER_MAP: ${{ inputs.signer_map }}
+          SCAN_PATHS: ${{ inputs.paths }}
+          BANNED: ${{ inputs.banned_digests }}
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/images.json" <<'PY'
+          import glob, json, os, re, sys
+
+          errors = []
+          def err(msg):
+              errors.append(msg)
+              print(f"::error title=verify-signatures::{msg}")
+
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          REPO = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+")
+          REF = re.compile(r"(?P<repo>" + REPO.pattern + r")(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?")
+
+          # ── the signer map ──
+          path = os.environ["SIGNER_MAP"]
+          if not path or os.path.isabs(path) or ".." in path.split("/"):
+              err(f"signer_map '{path}' must be a relative path inside the repository"); sys.exit(1)
+          try:
+              signers = json.load(open(path, encoding="utf-8"))
+          except (OSError, ValueError) as e:
+              err(f"signer_map {path}: {e}"); sys.exit(1)
+          if not isinstance(signers, dict) or not signers:
+              err(f"signer_map {path} must be a non-empty object"); sys.exit(1)
+          for repo, s in signers.items():
+              if not REPO.fullmatch(repo):
+                  err(f"signer_map: '{repo}' is not <registry>/<repository> (no tag, no digest, no pattern)")
+              if not isinstance(s, dict) or set(s) != {"issuer", "identities"}:
+                  err(f"signer_map: '{repo}' must be exactly {{issuer, identities}}"); continue
+              if not isinstance(s["issuer"], str) or not re.fullmatch(r"https://[^\s*]+", s["issuer"]):
+                  err(f"signer_map: '{repo}' issuer must be an https URL")
+              ids = s["identities"]
+              if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and re.fullmatch(r"\S+", i) for i in ids):
+                  err(f"signer_map: '{repo}' identities must be a non-empty list of exact identities")
+          # ── the banned list ──
+          banned = set()
+          for line in os.environ.get("BANNED", "").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              if not DIGEST.fullmatch(line):
+                  err(f"banned_digests: '{line}' is not sha256:<64 hex>")
+              banned.add(line)
+          # ── the manifests ──
+          files = []
+          for pat in os.environ["SCAN_PATHS"].splitlines():
+              pat = pat.strip()
+              if not pat:
+                  continue
+              if os.path.isabs(pat) or ".." in pat.split("/"):
+                  err(f"paths: '{pat}' must be relative and inside the repository"); continue
+              hit = sorted(f for f in glob.glob(pat, recursive=True) if os.path.isfile(f))
+              if not hit:
+                  err(f"paths: '{pat}' matches no file")
+              files += hit
+          if errors:
+              sys.exit(1)
+
+          # Every `image:` value must be a digest reference; every digest reference anywhere is collected.
+          # Line-based, so it needs no YAML library and also reads JSON and Helm-rendered text.
+          IMAGE_KEY = re.compile(r"""^\s*(?:-\s+)?["']?image["']?\s*:\s*["']?([^"'\s#]+)""")
+          ANY_DIGEST_REF = re.compile(r"(?<![\w./:-])(" + REPO.pattern + r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64})")
+          found = {}
+          for f in sorted(set(files)):
+              for n, line in enumerate(open(f, encoding="utf-8", errors="replace"), 1):
+                  m = IMAGE_KEY.match(line)
+                  if m:
+                      r = REF.fullmatch(m.group(1))
+                      if not r or not r.group("digest"):
+                          err(f"{f}:{n}: image '{m.group(1)}' is not pinned by digest (a tag can move; pin repository@sha256:...)")
+                  for ref in ANY_DIGEST_REF.findall(line):
+                      r = REF.fullmatch(ref)
+                      if r and r.group("digest"):
+                          found.setdefault((r.group("repo"), r.group("digest")), f"{f}:{n}")
+          if not found and not errors:
+              err(f"no digest-pinned image found in {len(set(files))} file(s): refusing to pass on nothing")
+          images = []
+          for (repo, d), where in sorted(found.items()):
+              if repo not in signers:
+                  err(f"{where}: {repo} is not in the signer map")
+                  continue
+              if d in banned:
+                  err(f"{where}: {repo}@{d} is BANNED")
+                  continue
+              images.append({"repo": repo, "digest": d, "issuer": signers[repo]["issuer"],
+                             "identities": signers[repo]["identities"], "where": where})
+          if errors:
+              sys.exit(1)
+          json.dump(images, open(sys.argv[1], "w"))
+          # ECR registries to log in to: <account>.dkr.ecr.<region>.amazonaws.com
+          accts = sorted({m.group(1) for i in images for m in [re.match(r"^([0-9]{12})\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/", i["repo"])] if m})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write("images=" + json.dumps([i["repo"] + "@" + i["digest"] for i in images]) + "\n")
+              o.write("registries=" + ",".join(accts) + "\n")
+          print(f"{len(images)} image(s) to verify, from {len(set(files))} file(s)")
+          PY
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      # The installer verifies what it downloads; this pins the bytes we then run, by our own checksum
+      # (sigstore/cosign v3.1.4 cosign_checksums.txt).
+      - name: cosign is v3.1.4, by checksum
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) want=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+            x86_64)        want=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
+            *) echo "::error::no pinned cosign checksum for $(uname -m)"; exit 1 ;;
+          esac
+          got="$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::cosign hashes to $got, not v3.1.4's $want"; exit 1; }
+          cosign version 2>&1 | grep -E '^GitVersion:' || true
+
+      - name: Assume the caller's read-only ECR role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ inputs.role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Log in to the images' ECR registries
+        if: steps.find.outputs.registries != ''
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registries: ${{ steps.find.outputs.registries }}
+
+      # Every image, every check; all failures are reported before the job fails. An image passes when
+      # one of its mapped identities verifies BOTH its signature and its CycloneDX attestation.
+      - name: Verify every image (signature + CycloneDX attestation, exact identity)
+        id: verify
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/images.json" <<'PY'
+          import json, os, subprocess, sys
+          images = json.load(open(sys.argv[1]))
+          if not images:
+              print("::error title=verify-signatures::no images to verify: refusing to pass on nothing"); sys.exit(1)
+          def run(args):
+              p = subprocess.run(["cosign"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              return p.returncode == 0, (p.stderr.strip().splitlines() or [""])[-1][:300]
+          bad = 0
+          for i in images:
+              ref = i["repo"] + "@" + i["digest"]
+              why = []
+              for ident in i["identities"]:
+                  pin = ["--certificate-identity", ident, "--certificate-oidc-issuer", i["issuer"]]
+                  ok_sig, e1 = run(["verify"] + pin + [ref])
+                  if not ok_sig:
+                      why.append(f"signature by {ident}: {e1}"); continue
+                  ok_att, e2 = run(["verify-attestation", "--type", "cyclonedx"] + pin + [ref])
+                  if ok_att:
+                      print(f"verified {ref} (signed and attested by {ident})"); break
+                  why.append(f"cyclonedx attestation by {ident}: {e2}")
+              else:
+                  bad += 1
+                  print(f"::error title=verify-signatures::{i['where']}: {ref} does not verify: " + " | ".join(why))
+          if bad:
+              print(f"::error title=verify-signatures::{bad} of {len(images)} image(s) failed verification"); sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write("verified=true\n")
+          print(f"all {len(images)} image(s) verified")
+          PY
