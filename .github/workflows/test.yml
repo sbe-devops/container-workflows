@@ -224,10 +224,25 @@ jobs:
           persist-credentials: false
       - uses: sbe-devops/security-actions/.github/actions/workflow-lint@v0.5.0
 
+  # verify-signatures.yml's own step bytes, against fixtures and a stub cosign that refuses any call not
+  # pinned exactly; then a mutant per check.
+  verify-signatures:
+    name: verify-signatures (cases, mutants)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: tests/verify-signatures.sh
+        run: bash tests/verify-signatures.sh
+      - name: tests/mutate-verify-signatures.sh
+        run: bash tests/mutate-verify-signatures.sh
+
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:

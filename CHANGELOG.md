@@ -8,6 +8,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ## [Unreleased]
 
+### Added
+
+- **`verify-signatures.yml`: a deploy gate on signed, attested, digest-pinned images** (Eric, 2026-11-29; FB CE-2026-11-29-12: "SBE owns it, FB calls it").
+  - **Inputs:** a committed signer map (repository → issuer + exact identities, no regexp), the rendered manifests to scan (`paths`), `banned_digests`, and a read-only ECR `role_arn`.
+  - **Fails on:** a tag-only or bare image, an unmapped repository, a banned digest, a missing signature, the wrong identity or issuer, a missing CycloneDX attestation, a path matching nothing, and zero images.
+  - **Output:** `verified` is `"true"` only on success. A deploy gates on it, because a skipped job counts as a passing check.
+  - **cosign** is v3.1.4, pinned by sha256, and the **signature layout is explicit**: `--new-bundle-format=false --experimental-oci11=false`, because SBE signs with cosign v2.5.2's legacy `.sig`/`.att` tags. A GitHub identity's shape is checked before any credential. **Permissions:** `id-token: write` and `contents: read` only.
+  - **Tests:** `tests/verify-signatures.sh` (34 cases on the workflow's own step bytes, with a stub cosign that refuses any call not pinned exactly) and `tests/mutate-verify-signatures.sh` (16/16 killed).
+
 ### Security
 
 - **security-actions `v0.4.0` → `v0.4.1`** (all 10 pins: docker-release's `scan`, `sbom`, `sign` ×2, `attest` ×2; image-mirror's `scan`, `sbom`, `sign`, `attest`).

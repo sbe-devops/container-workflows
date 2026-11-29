@@ -89,6 +89,16 @@ Any `tf-aws-ec2-docker` service that terminates TLS. Implements ADR-0038: the ho
 
 ---
 
+### `verify-signatures.yml` — Gate a deploy on signed, attested, digest-pinned images
+
+Reads the caller's **rendered manifests** and a committed **signer map**, then fails unless every image is:
+- **pinned by digest** (an `image:` by tag, or a bare name, fails);
+- **mapped** (its repository is a key in the signer map);
+- **not banned** (`banned_digests`);
+- **signed AND CycloneDX-attested** by one of the map's **exact** identities, from the map's issuer (`cosign verify` and `cosign verify-attestation --type cyclonedx`, `--certificate-identity`, never `-regexp`).
+
+**Zero images found fails.** Every failure is reported before the job fails. cosign v3.1.4 is pinned by version and by sha256.
+
 ### `release-drafter.yml` — Release notes automation
 
 Automatically drafts release notes from merged pull request titles, grouped by PR label. Triggers on push to `main` and on PR open/sync. See `.github/release-drafter.yml` for label-to-category mapping. Do not call this workflow directly — it runs on its own triggers.
@@ -216,6 +226,57 @@ jobs:
 The destination path is the upstream path **with the registry host dropped** — the SBE
 convention (registries churn, the path is stable). Set `push: false` on PRs to scan without
 copying.
+
+### Gate a deploy on verified signatures
+
+```yaml
+jobs:
+  verify:
+    # 🔴 NO `if:` HERE. A skipped job counts as a PASSING required check.
+    permissions:
+      id-token: write
+      contents: read
+    uses: sbe-devops/container-workflows/.github/workflows/verify-signatures.yml@vX.Y.Z
+    with:
+      signer_map: .sbe/signers.json          # committed, reviewed like code
+      paths: |
+        rendered/**/*.yaml
+      banned_digests: |
+        sha256:<64 hex>                     # optional
+      role_arn: arn:aws:iam::<account>:role/<read-only-ecr-role>
+
+  deploy:
+    needs: verify
+    # Gate on the OUTPUT, not just on `needs`: it is "true" only when every image verified, and
+    # empty when verify failed or was skipped.
+    if: needs.verify.outputs.verified == 'true'
+    ...
+```
+
+**The signer map** (`signer_map`): image repository (no tag, no digest) → issuer and exact identities. Any listed identity may have signed. List each signing workflow at each release tag you accept. Under GitHub's issuer an identity must have the exact form `https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@refs/tags/<tag>` (or `@refs/heads/<branch>`): anything else fails before any credential.
+
+**Signature layout:** SBE's images are signed by cosign **v2.5.2**, which stores signatures and attestations as the legacy `sha256-<digest>.sig` / `.att` tags. The gate verifies with cosign v3.1.4 and passes **`--new-bundle-format=false --experimental-oci11=false`** explicitly, rather than relying on v3's fallback from its bundle default. When SBE's signer moves to Sigstore bundles, these flags change in the same release.
+
+```json
+{
+  "112401921630.dkr.ecr.us-east-1.amazonaws.com/csi-golang/golang1-26": {
+    "issuer": "https://token.actions.githubusercontent.com",
+    "identities": [
+      "https://github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml@refs/tags/v0.13.2"
+    ]
+  }
+}
+```
+
+**Trust** (the `role_arn` role, read-only ECR: `ecr:GetAuthorizationToken`, `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer` on the images' repositories). The OIDC token this job presents carries:
+
+| claim | value |
+|---|---|
+| `aud` | `sts.amazonaws.com` |
+| `job_workflow_ref` | `sbe-devops/container-workflows/.github/workflows/verify-signatures.yml@refs/tags/vX.Y.Z` |
+| `sub` | the CALLER's subject (`repo:<org>/<repo>:...`, per the caller's event and environment) |
+
+Pin the trust to **both** the caller's `sub` and this `job_workflow_ref` at a release tag (`StringEquals`, not `StringLike`), so only this workflow, at a tag you reviewed, from your repository, can assume it.
 
 ### Promote versioned tag to `latest`
 
