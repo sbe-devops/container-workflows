@@ -6,7 +6,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wf="$here/../.github/workflows/verify-signatures.yml"
-EXPECTED=12
+EXPECTED=14
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vsigmut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -38,6 +38,8 @@ mutate "F3  zero images passes the find step"    's/if not found and not errors:
 mutate "F4  a tag-only image: is not refused"    's/if not r or not r\.group\("digest"\):/if False:/'
 mutate "F5  a path matching nothing is ignored"  's/if not hit:/if False:/'
 mutate "F6  the signer-map shape is not checked" 's/if not isinstance\(s, dict\) or set\(s\) != \{"issuer", "identities"\}:/if not isinstance(s, dict):/'
+mutate "V6  the layout is left to cosign's default" 's/          LAYOUT = \["--new-bundle-format=false", "--experimental-oci11=false"\]/          LAYOUT = []/'
+mutate "F7  a GitHub identity's shape is not checked" 's/elif s\.get\("issuer"\) == GITHUB_ISSUER:/elif False:/'
 mutate "C1  any cosign binary is accepted"       's/\[ "\$got" = "\$want" \] \|\|/true ||/'
 
 ran=$((killed + survived + defects))

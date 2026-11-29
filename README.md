@@ -253,7 +253,9 @@ jobs:
     ...
 ```
 
-**The signer map** (`signer_map`): image repository (no tag, no digest) → issuer and exact identities. Any listed identity may have signed. List each signing workflow at each release tag you accept.
+**The signer map** (`signer_map`): image repository (no tag, no digest) → issuer and exact identities. Any listed identity may have signed. List each signing workflow at each release tag you accept. Under GitHub's issuer an identity must have the exact form `https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@refs/tags/<tag>` (or `@refs/heads/<branch>`): anything else fails before any credential.
+
+**Signature layout:** SBE's images are signed by cosign **v2.5.2**, which stores signatures and attestations as the legacy `sha256-<digest>.sig` / `.att` tags. The gate verifies with cosign v3.1.4 and passes **`--new-bundle-format=false --experimental-oci11=false`** explicitly, rather than relying on v3's fallback from its bundle default. When SBE's signer moves to Sigstore bundles, these flags change in the same release.
 
 ```json
 {

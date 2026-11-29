@@ -34,19 +34,23 @@ cat > "$tmp/bin/cosign" <<'STUB'
 echo "cosign $*" >> "$COSIGN_LOG"
 kind="$1"; shift
 case "$kind" in verify) k=sig ;; verify-attestation) k=att ;; version) echo "GitVersion: stub"; exit 0 ;; *) echo "stub: unexpected $kind" >&2; exit 9 ;; esac
-id="" iss="" typ="" ref=""
+id="" iss="" typ="" ref="" legacy="" nooci11=""
 while [ $# -gt 0 ]; do
   case "$1" in
     *regexp*) echo "stub: a regexp flag ($1) is never allowed" >&2; exit 8 ;;
     --certificate-identity) id="$2"; shift ;;
     --certificate-oidc-issuer) iss="$2"; shift ;;
     --type) typ="$2"; shift ;;
+    --new-bundle-format=false) legacy=1 ;;
+    --experimental-oci11=false) nooci11=1 ;;
     -*) echo "stub: unexpected flag $1" >&2; exit 9 ;;
     *) ref="$1" ;;
   esac
   shift
 done
 [ -n "$id" ] && [ -n "$iss" ] || { echo "stub: identity and issuer are required" >&2; exit 8; }
+# SBE's signatures are cosign v2's legacy tag layout: the gate must ask for it explicitly, never by default.
+[ -n "$legacy" ] && [ -n "$nooci11" ] || { echo "stub: the legacy layout must be set explicitly (--new-bundle-format=false --experimental-oci11=false)" >&2; exit 8; }
 [ "$k" = sig ] || [ "$typ" = cyclonedx ] || { echo "stub: attestation without --type cyclonedx" >&2; exit 8; }
 if grep -qxF "$k $ref $id $iss" "$SIGDB"; then exit 0; fi
 echo "Error: no matching signatures" >&2; exit 1
@@ -120,7 +124,7 @@ if grep -qF "verified $R2@$D2 (signed and attested by $ID_PRO)" "$tmp/out"; then
   ok "control: an image passes on its SECOND listed identity"; else bad "second identity" "$(cat "$tmp/out")"; fi
 if grep -q -- '-regexp' "$tmp/cosign.log"; then bad "no call uses -regexp" "$(cat "$tmp/cosign.log")"
 else ok "no cosign call uses a -regexp flag ($(wc -l < "$tmp/cosign.log" | tr -d ' ') calls, all pinned exactly)"; fi
-if grep -qF "cosign verify-attestation --type cyclonedx --certificate-identity $ID_REL --certificate-oidc-issuer $ISS $R1@$D1" "$tmp/cosign.log"; then
+if grep -qF "cosign verify-attestation --type cyclonedx --new-bundle-format=false --experimental-oci11=false --certificate-identity $ID_REL --certificate-oidc-issuer $ISS $R1@$D1" "$tmp/cosign.log"; then
   ok "the attestation check is cyclonedx, by the same identity and issuer"; else bad "attestation call" "$(cat "$tmp/cosign.log")"; fi
 
 # The issuer is the MAPPED one, not an assumed GitHub default: a map naming another issuer must pass on it.
@@ -167,6 +171,11 @@ fixture "$tmp/repo"; printf '{"%s": {"issuer": "%s", "identities": []}}' "$R1" "
 expect_fail "a signer-map entry with no identities" "identities must be a non-empty list"
 fixture "$tmp/repo"; printf '{"%s": {"issuer": "%s", "identity_regexp": ".*"}}' "$R1" "$ISS" > "$tmp/repo/.sbe/signers.json"
 expect_fail "a signer-map entry with a regexp field" "must be exactly {issuer, identities}"
+
+fixture "$tmp/repo"; python3 -I -c 'import json,sys;p=sys.argv[1];m=json.load(open(p));m[sys.argv[2]]["identities"]=["github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml@v0.13.2"];json.dump(m,open(p,"w"))' "$tmp/repo/.sbe/signers.json" "$R1"
+expect_fail "a GitHub identity with no https:// and no refs/tags/ (TOOLING)" "is not https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@refs/(tags|heads)/<ref>"
+fixture "$tmp/repo"; python3 -I -c 'import json,sys;p=sys.argv[1];m=json.load(open(p));m[sys.argv[2]]["identities"]=["https://github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml"];json.dump(m,open(p,"w"))' "$tmp/repo/.sbe/signers.json" "$R1"
+expect_fail "a GitHub identity with no @ref at all" "is not https://github.com/<owner>/<repo>/.github/workflows/"
 
 echo "── every failure is reported, not just the first ────────────────────────────────"
 fixture "$tmp/repo"; printf '%s\n' "          image: $R1@$D3" >> "$tmp/repo/rendered/app/deploy.yaml"

@@ -93,6 +93,8 @@ jobs:
               print(f"::error title=verify-signatures::{msg}")
 
           DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
+          GH_IDENTITY = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/(?:tags|heads)/[A-Za-z0-9_./-]+")
           REPO = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+")
           REF = re.compile(r"(?P<repo>" + REPO.pattern + r")(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?")
 
@@ -116,6 +118,12 @@ jobs:
               ids = s["identities"]
               if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and re.fullmatch(r"\S+", i) for i in ids):
                   err(f"signer_map: '{repo}' identities must be a non-empty list of exact identities")
+              elif s.get("issuer") == GITHUB_ISSUER:
+                  # A GitHub Actions identity is the signing WORKFLOW at a ref. Anything else under GitHub's issuer
+                  # is a typo that would only fail later, at verify (TOOLING's review of #31).
+                  for i in ids:
+                      if not GH_IDENTITY.fullmatch(i):
+                          err(f"signer_map: '{repo}' identity '{i}' is not https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@refs/(tags|heads)/<ref>")
           # ── the banned list ──
           banned = set()
           for line in os.environ.get("BANNED", "").splitlines():
@@ -221,6 +229,13 @@ jobs:
           images = json.load(open(sys.argv[1]))
           if not images:
               print("::error title=verify-signatures::no images to verify: refusing to pass on nothing"); sys.exit(1)
+          # 🔴 THE SIGNATURE LAYOUT IS SET EXPLICITLY, never left to cosign's default. SBE's images are signed by
+          # cosign v2.5.2 (security-actions sign/attest), which stores signatures and attestations as the LEGACY
+          # `sha256-<digest>.sig` / `.att` tags. cosign v3.1.4 defaults to --new-bundle-format=true (a Sigstore
+          # bundle, found through OCI referrers) and only FALLS BACK to the legacy layout when it finds no bundle
+          # or the referrers lookup errors (cmd/cosign/cli/verify/verify.go @ v3.1.4). This gate reads the legacy
+          # layout on purpose. When SBE's signer moves to bundles, these two flags change WITH it, in one release.
+          LAYOUT = ["--new-bundle-format=false", "--experimental-oci11=false"]
           def run(args):
               p = subprocess.run(["cosign"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
               return p.returncode == 0, (p.stderr.strip().splitlines() or [""])[-1][:300]
@@ -230,10 +245,10 @@ jobs:
               why = []
               for ident in i["identities"]:
                   pin = ["--certificate-identity", ident, "--certificate-oidc-issuer", i["issuer"]]
-                  ok_sig, e1 = run(["verify"] + pin + [ref])
+                  ok_sig, e1 = run(["verify"] + LAYOUT + pin + [ref])
                   if not ok_sig:
                       why.append(f"signature by {ident}: {e1}"); continue
-                  ok_att, e2 = run(["verify-attestation", "--type", "cyclonedx"] + pin + [ref])
+                  ok_att, e2 = run(["verify-attestation", "--type", "cyclonedx"] + LAYOUT + pin + [ref])
                   if ok_att:
                       print(f"verified {ref} (signed and attested by {ident})"); break
                   why.append(f"cyclonedx attestation by {ident}: {e2}")
