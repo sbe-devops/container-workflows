@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# test.yml `sign-arm64`: after docker-release's sign/attest actions ran on BOTH the index and its
+# linux/arm64 manifest, check them the way verify-signatures.yml does (cosign v3.1.4, the legacy
+# layout, an exact identity and issuer, then the CycloneDX attestation), and check that the
+# controls FAIL: a wrong identity, a wrong issuer, and an image nobody signed.
+#
+# env: REPO (registry/repository), INDEX, CHILD, UNSIGNED (sha256 digests),
+#      GITHUB_WORKFLOW_REF (set by the runner: the identity this job signed as).
+set -euo pipefail
+
+for d in "$INDEX" "$CHILD" "$UNSIGNED"; do
+  [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::not a digest: '$d'"; exit 1; }
+done
+[ "$INDEX" != "$CHILD" ] || { echo "::error::the index and the child are one digest: provenance was off, so this tests nothing"; exit 1; }
+[ -n "${GITHUB_WORKFLOW_REF:-}" ] || { echo "::error::GITHUB_WORKFLOW_REF is unset"; exit 1; }
+
+IDENT="https://github.com/${GITHUB_WORKFLOW_REF}"
+ISSUER="https://token.actions.githubusercontent.com"
+WRONG_IDENT="https://github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml@refs/heads/main"
+WRONG_ISSUER="https://accounts.google.com"
+# verify-signatures.yml's LAYOUT, verbatim: the signer (security-actions, cosign v2) writes legacy tags.
+LAYOUT=(--new-bundle-format=false --experimental-oci11=false)
+
+bad=0
+check() { # check <want: pass|fail> <label> <cosign args...>
+  local want="$1" label="$2"; shift 2
+  if cosign "$@" >/dev/null 2>"$RUNNER_TEMP/cosign.err"; then got=pass; else got=fail; fi
+  if [ "$got" = "$want" ]; then
+    echo "  ✅ $label: $got"
+  else
+    echo "  🔴 $label: $got, want $want: $(tail -1 "$RUNNER_TEMP/cosign.err" | cut -c1-300)"
+    bad=$((bad + 1))
+  fi
+}
+
+echo "identity: $IDENT"
+for kind in INDEX CHILD; do
+  ref="${REPO}@${!kind}"
+  check pass "$kind signature, exact identity" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "$ref"
+  check pass "$kind CycloneDX attestation, exact identity" verify-attestation --type cyclonedx "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "$ref"
+done
+ref="${REPO}@${CHILD}"
+check fail "CHILD signature, wrong identity" verify "${LAYOUT[@]}" --certificate-identity "$WRONG_IDENT" --certificate-oidc-issuer "$ISSUER" "$ref"
+check fail "CHILD attestation, wrong identity" verify-attestation --type cyclonedx "${LAYOUT[@]}" --certificate-identity "$WRONG_IDENT" --certificate-oidc-issuer "$ISSUER" "$ref"
+check fail "CHILD signature, wrong issuer" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$WRONG_ISSUER" "$ref"
+ref="${REPO}@${UNSIGNED}"
+check fail "UNSIGNED image (control), exact identity" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "$ref"
+
+if [ "$bad" -ne 0 ]; then echo "🔴 $bad case(s) wrong"; exit 1; fi
+echo "✅ both digests verify by the exact identity; wrong identity, wrong issuer and unsigned all fail"

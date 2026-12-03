@@ -149,6 +149,14 @@ on:
           The pushed image's digest (sha256:...), the same one signed and attested. Empty when
           push is false. Consumers that run an image by digest (never by tag) read it here.
         value: ${{ jobs.build.outputs.image_digest || jobs.push.outputs.image_digest }}
+      image_digest_arm64:
+        description: >
+          The digest of the pushed linux/arm64 image MANIFEST (sha256:...): the single-architecture
+          image inside image_digest's index, the one that was tested, scanned and verified. Empty
+          when push is false. Use it where a runtime refuses an image index (AWS Lambda). It is
+          signed and SBOM-attested in its own right, by the same identity as image_digest, so a deploy
+          gate verifies this digest, the one that runs.
+        value: ${{ jobs.build.outputs.image_digest_arm64 || jobs.push.outputs.image_digest_arm64 }}
 
 env:
   TEST_IMAGE: test-image:${{ inputs.image_tag }}
@@ -170,6 +178,7 @@ jobs:
     outputs:
       image_tag: ${{ steps.final_tag.outputs.image_tag }}
       image_digest: ${{ steps.push.outputs.digest }}
+      image_digest_arm64: ${{ steps.pushed_manifest.outputs.manifest }}
       tested_manifest: ${{ steps.tested.outputs.manifest }}
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
@@ -466,6 +475,7 @@ jobs:
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
       - name: The pushed image is the tested image
+        id: pushed_manifest
         if: (inputs.push) && inputs.verify_command == ''
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -486,6 +496,8 @@ jobs:
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
+          # Written only after the check: it is the tested manifest, never an unchecked one.
+          echo "manifest=${child}" >> "$GITHUB_OUTPUT"
 
       - name: Sign image
         if: (inputs.push && inputs.sign) && inputs.verify_command == ''
@@ -498,6 +510,23 @@ jobs:
         uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}
+          sbom-file: ${{ steps.sbom.outputs.sbom-file }}
+
+      # The linux/arm64 image MANIFEST is what a runtime that refuses an index (AWS Lambda) runs, so it is
+      # signed and attested too, in this job, by the same identity as the index. A deploy gate then
+      # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
+      # binds nothing, because whoever sets the deployed digest can substitute another child).
+      - name: Sign the arm64 image
+        if: (inputs.push && inputs.sign) && inputs.verify_command == ''
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+
+      - name: Attest SBOM on the arm64 image
+        if: (inputs.push && inputs.sbom) && inputs.verify_command == ''
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
           sbom-file: ${{ steps.sbom.outputs.sbom-file }}
 
       # 🔑 The release TAG lands LAST (v0.13.2). The push is by digest, so until here the tag doesn't exist:
@@ -631,6 +660,7 @@ jobs:
       contents: read
     outputs:
       image_digest: ${{ steps.push.outputs.digest }}
+      image_digest_arm64: ${{ steps.pushed_manifest.outputs.manifest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -728,6 +758,7 @@ jobs:
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
       - name: The pushed image is the tested image
+        id: pushed_manifest
         if: inputs.push
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -748,6 +779,8 @@ jobs:
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
+          # Written only after the check: it is the tested manifest, never an unchecked one.
+          echo "manifest=${child}" >> "$GITHUB_OUTPUT"
 
       - name: Download the SBOM
         if: inputs.sbom
@@ -776,6 +809,23 @@ jobs:
         uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}
+          sbom-file: ${{ steps.sbom_file.outputs.path }}
+
+      # The linux/arm64 image MANIFEST is what a runtime that refuses an index (AWS Lambda) runs, so it is
+      # signed and attested too, in this job, by the same identity as the index. A deploy gate then
+      # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
+      # binds nothing, because whoever sets the deployed digest can substitute another child).
+      - name: Sign the arm64 image
+        if: inputs.push && inputs.sign
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+
+      - name: Attest SBOM on the arm64 image
+        if: inputs.push && inputs.sbom
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
           sbom-file: ${{ steps.sbom_file.outputs.path }}
 
       # 🔑 The release TAG lands LAST (v0.13.2). The push is by digest, so until here the tag doesn't exist:
