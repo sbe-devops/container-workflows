@@ -373,7 +373,7 @@ jobs:
 | `push` | no | `true` | Copy after scanning; `false` = scan only |
 | `trivy_scan` | no | `true` | Scan the upstream image before copying |
 | `trivy_severity` | no | `HIGH,CRITICAL` | Severities that fail the mirror |
-| `trivyignore` | no | `""` | The **content** of a Trivy YAML ignore file for this image only: a waiver for a CVE no upstream release fixes yet. Each entry is exactly `{id, statement, expired_at}` (≤ 90 days), checked by security-actions' scan, which runs here as `artifact-origin: third_party` (fixed, never an input). |
+| `trivyignore` | no | `""` | The **content** of a Trivy YAML ignore file for this image only: a waiver for a CVE no upstream release fixes yet. Each entry is exactly `{id, statement, expired_at}` and expires **at most 30 days out** (checked in this workflow before the scan: the waiver ruling's cap, tighter than the scan's own 90), and every entry is checked by security-actions' scan, which runs here as `artifact-origin: third_party` (fixed, never an input). |
 | `sbom` / `sign` | no | `false` | SBOM attestation / keyless Cosign signature |
 | `crane_version` | no | `v0.20.6` | Pinned go-containerregistry release |
 | `aws_region` | no | `us-east-1` | ECR region |

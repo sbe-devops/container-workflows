@@ -207,6 +207,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tests/mirror-origin.py
+      # ...and the mirror's 30-day waiver cap, on the write step's own bytes (+30 passes, +31 fails), 9 mutants.
+      - run: python3 tests/mirror-waiver-cap.py
 
   # The input checks and the tag resolution, run on their own bytes with injection payloads,
   # plus the control: main's old step, substituted as GitHub does, runs the payload.

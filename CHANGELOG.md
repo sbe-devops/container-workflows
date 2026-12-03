@@ -15,7 +15,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 ### Added
 
 - **`image-mirror.yml`: `trivyignore`, a checked waiver for a third-party CVE no upstream release fixes yet** (ruling (b) step 2, ORCA 2026-12-03).
-  - The input is the **content** of a Trivy YAML ignore file for that one image. It is written from `env:` to the empty workspace, and passed to **security-actions `scan@v0.7.0`**, which checks every entry (`{id, statement, expired_at}`, an exact id, ≤ 90 days) and refuses anything else.
+  - The input is the **content** of a Trivy YAML ignore file for that one image. It is written from `env:` to the empty workspace, and passed to **security-actions `scan@v0.7.0`**, which checks every entry (`{id, statement, expired_at}`, an exact id, not lapsed) and refuses anything else. **The mirror caps a waiver at 30 days** (the waiver ruling), checked in the write step before the scan; the scan's own ceiling is 90 (PROOF on #34). `tests/mirror-waiver-cap.py` runs that step's own bytes: +30 days passes, +31 fails, quoted dates too, every entry checked, a non-date or a missing list fails closed; 9/9 mutants caught.
   - The scan runs as **`artifact-origin: third_party`, a literal in this workflow**. No `workflow_call` input forwards it, so a caller can never relax the `built` rule (no waiver for a CVE with a fixed version) for an image SBE builds.
   - **`tests/mirror-origin.py`** (gated in `test.yml`): a literal origin, `third_party` only in image-mirror, no input named like it, and the file written from `env`. Four mutants each fail it.
 
