@@ -10,6 +10,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ### Added
 
+- **`image-mirror.yml`: `trivyignore`, a checked waiver for a third-party CVE no upstream release fixes yet** (ruling (b) step 2, ORCA 2026-12-03).
+  - The input is the **content** of a Trivy YAML ignore file for that one image. It is written from `env:` to the empty workspace, and passed to **security-actions `scan@v0.7.0`**, which checks every entry (`{id, statement, expired_at}`, an exact id, ≤ 90 days) and refuses anything else.
+  - The scan runs as **`artifact-origin: third_party`, a literal in this workflow**. No `workflow_call` input forwards it, so a caller can never relax the `built` rule (no waiver for a CVE with a fixed version) for an image SBE builds.
+  - **`tests/mirror-origin.py`** (gated in `test.yml`): a literal origin, `third_party` only in image-mirror, no input named like it, and the file written from `env`. Four mutants each fail it.
+
 - **`verify-signatures.yml`: a deploy gate on signed, attested, digest-pinned images** (Eric, 2026-11-29; FB CE-2026-11-29-12: "SBE owns it, FB calls it").
   - **Inputs:** a committed signer map (repository → issuer + exact identities, no regexp), the rendered manifests to scan (`paths`), `banned_digests`, and a read-only ECR `role_arn`.
   - **Fails on:** a tag-only or bare image, an unmapped repository, a banned digest, a missing signature, the wrong identity or issuer, a missing CycloneDX attestation, a path matching nothing, and zero images.
@@ -19,6 +24,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ### Security
 
+- **image-mirror's `scan`: security-actions `v0.5.3` → `v0.7.0`** (it refuses a `.trivyignore*`, `trivy.yaml` or `trivy-secret.yaml` in the workspace, and pins Trivy's ignore and config files, so only the checked `trivyignore` can suppress).
 - **security-actions `v0.4.0` → `v0.4.1`** (all 10 pins: docker-release's `scan`, `sbom`, `sign` ×2, `attest` ×2; image-mirror's `scan`, `sbom`, `sign`, `attest`).
   - **v0.4.1** is security-actions#5: `sign`/`attest` take their inputs through `env:`, and refuse an `image-ref` that isn't `<registry>/<repository>@sha256:<64 hex>` before cosign is installed.
   - **Every call here already passes `<ecr_repository_url>@<digest>`.** image-mirror doesn't check `ecr_repository_url` itself, so v0.4.1's `image-ref` check is now what holds it at the sink.

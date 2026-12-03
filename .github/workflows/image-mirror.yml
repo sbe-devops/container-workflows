@@ -65,6 +65,16 @@ on:
         required: false
         type: string
         default: "1"
+      trivyignore:
+        description: >-
+          Optional: the CONTENT (not a path) of a Trivy YAML ignore file for THIS image only, a waiver for a CVE
+          whose fix no upstream RELEASE ships yet. The scan runs as `artifact-origin: third_party`, fixed here and
+          never an input, and security-actions checks every entry before Trivy runs: exactly {id, statement,
+          expired_at}, an exact CVE/GHSA id, a reason, and a date at most 90 days out (an expired entry stops
+          applying). Anything else fails the scan. At most 64 KiB.
+        required: false
+        type: string
+        default: ""
       sbom:
         description: Generate a CycloneDX SBOM and attach it as a Cosign attestation after the copy.
         required: false
@@ -129,15 +139,31 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Mirroring ${SOURCE_IMAGE} -> ${ECR_REPOSITORY_URL}:${tag}"
 
+      # The waiver file, written from the caller's input (data, through env: never pasted into the script).
+      # The workspace holds no checkout, so this is the only file in it; the scan checks every entry.
+      - name: Write the ignore file
+        if: inputs.trivy_scan && inputs.trivyignore != ''
+        env:
+          TRIVYIGNORE: ${{ inputs.trivyignore }}
+        run: |
+          set -euo pipefail
+          [ "${#TRIVYIGNORE}" -le 65536 ] || { echo "::error::trivyignore is over 64 KiB"; exit 1; }
+          printf '%s\n' "$TRIVYIGNORE" > "$GITHUB_WORKSPACE/sbe-mirror-ignore.yaml"
+
       # Scan the UPSTREAM image first — a failing image must never reach the registry.
+      # artifact-origin is `third_party` HERE, a literal: this workflow only ever scans an image someone
+      # else built, so an entry may name a CVE whose fix no upstream release ships yet. No input forwards
+      # it (tests/mirror-origin.py), so a caller can't relax the `built` rule for an image SBE builds.
       - name: Scan upstream image
         if: inputs.trivy_scan
-        uses: sbe-devops/security-actions/.github/actions/scan@v0.5.3
+        uses: sbe-devops/security-actions/.github/actions/scan@v0.7.0
         with:
           image-ref: ${{ inputs.source_image }}
           severity: ${{ inputs.trivy_severity }}
           ignore-unfixed: ${{ inputs.ignore_unfixed }}
           exit-code: ${{ inputs.scan_exit_code }}
+          artifact-origin: third_party
+          trivyignore: ${{ inputs.trivyignore != '' && 'sbe-mirror-ignore.yaml' || '' }}
 
       - name: Check push credentials
         if: inputs.push

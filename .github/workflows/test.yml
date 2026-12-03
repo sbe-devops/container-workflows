@@ -196,6 +196,18 @@ jobs:
           persist-credentials: false
       - run: python3 tests/no-expr-in-run.py
 
+  # artifact-origin is the library's decision, never the caller's (security-actions v0.7.0): image-mirror
+  # scans as a literal third_party, no other workflow does, and no workflow_call input can forward it.
+  mirror-origin:
+    name: artifact-origin is a literal, never an input
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tests/mirror-origin.py
+
   # The input checks and the tag resolution, run on their own bytes with injection payloads,
   # plus the control: main's old step, substituted as GitHub does, runs the payload.
   input-injection:
@@ -242,7 +254,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, mirror-origin, input-injection, workflow-lint, verify-signatures]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:
