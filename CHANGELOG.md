@@ -10,6 +10,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ### Added
 
+- **`docker-release.yml`: an `image_digest_arm64` output**, the pushed linux/arm64 image **manifest** digest (ORCA, 2026-12-03; for `tf-aws-lambda-scheduled`, since Lambda refuses an image index).
+  - `image_digest` is unchanged: it is still the index digest, which is the one signed and attested.
+  - The new value is the manifest the "pushed image is the tested image" step already selects and checks. It is written only after that check, in both the build job and the push job.
+  - **Tests:** `tests/arm64-digest.py` checks the wiring (A1–A3), then runs the step body by path against manifests captured from a docker-release-shaped push (B1–B5: index, bare manifest, tested-differs, two arm64 entries, none), and catches 8/8 mutants.
+
 - **`verify-signatures.yml`: a deploy gate on signed, attested, digest-pinned images** (Eric, 2026-11-29; FB CE-2026-11-29-12: "SBE owns it, FB calls it").
   - **Inputs:** a committed signer map (repository → issuer + exact identities, no regexp), the rendered manifests to scan (`paths`), `banned_digests`, and a read-only ECR `role_arn`.
   - **Fails on:** a tag-only or bare image, an unmapped repository, a banned digest, a missing signature, the wrong identity or issuer, a missing CycloneDX attestation, a path matching nothing, and zero images.

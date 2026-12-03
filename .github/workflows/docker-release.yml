@@ -149,6 +149,13 @@ on:
           The pushed image's digest (sha256:...), the same one signed and attested. Empty when
           push is false. Consumers that run an image by digest (never by tag) read it here.
         value: ${{ jobs.build.outputs.image_digest || jobs.push.outputs.image_digest }}
+      image_digest_arm64:
+        description: >
+          The digest of the pushed linux/arm64 image MANIFEST (sha256:...): the single-architecture
+          image inside image_digest's index, the one that was tested, scanned and verified. Empty
+          when push is false. Use it where a runtime refuses an image index (AWS Lambda). The
+          signature and attestations are on image_digest, so verify image_digest, then deploy this.
+        value: ${{ jobs.build.outputs.image_digest_arm64 || jobs.push.outputs.image_digest_arm64 }}
 
 env:
   TEST_IMAGE: test-image:${{ inputs.image_tag }}
@@ -170,6 +177,7 @@ jobs:
     outputs:
       image_tag: ${{ steps.final_tag.outputs.image_tag }}
       image_digest: ${{ steps.push.outputs.digest }}
+      image_digest_arm64: ${{ steps.pushed_manifest.outputs.manifest }}
       tested_manifest: ${{ steps.tested.outputs.manifest }}
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
@@ -466,6 +474,7 @@ jobs:
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
       - name: The pushed image is the tested image
+        id: pushed_manifest
         if: (inputs.push) && inputs.verify_command == ''
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -486,6 +495,8 @@ jobs:
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
+          # Written only after the check: it is the tested manifest, never an unchecked one.
+          echo "manifest=${child}" >> "$GITHUB_OUTPUT"
 
       - name: Sign image
         if: (inputs.push && inputs.sign) && inputs.verify_command == ''
@@ -631,6 +642,7 @@ jobs:
       contents: read
     outputs:
       image_digest: ${{ steps.push.outputs.digest }}
+      image_digest_arm64: ${{ steps.pushed_manifest.outputs.manifest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -728,6 +740,7 @@ jobs:
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
       - name: The pushed image is the tested image
+        id: pushed_manifest
         if: inputs.push
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -748,6 +761,8 @@ jobs:
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
+          # Written only after the check: it is the tested manifest, never an unchecked one.
+          echo "manifest=${child}" >> "$GITHUB_OUTPUT"
 
       - name: Download the SBOM
         if: inputs.sbom

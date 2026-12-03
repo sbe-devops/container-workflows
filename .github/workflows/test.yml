@@ -226,6 +226,17 @@ jobs:
 
   # verify-signatures.yml's own step bytes, against fixtures and a stub cosign that refuses any call not
   # pinned exactly; then a mutant per check.
+  # docker-release's image_digest_arm64 output: the tested linux/arm64 manifest, never the index.
+  arm64-digest:
+    name: docker-release arm64 manifest digest (structure, step body, mutants)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tests/arm64-digest.py
+
   verify-signatures:
     name: verify-signatures (cases, mutants)
     runs-on: ubuntu-24.04-arm
@@ -242,7 +253,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures, arm64-digest]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:

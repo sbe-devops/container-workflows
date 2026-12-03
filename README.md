@@ -416,7 +416,8 @@ jobs:
 | Output | Description |
 |---|---|
 | `image_tag` | The final image tag pushed to ECR. If `version_extract_command` was set, this is `<runtime_version>-<image_tag>` (e.g. `3.11.15-v26.5.0`). Otherwise it is the raw `image_tag` input. |
-| `image_digest` | The pushed image's digest (`sha256:…`), the one that was signed and attested. Empty when `push: false`. Also written to the job summary as `<repo>@<digest>`. Read it here to run or pin the image **by digest, never by tag**. |
+| `image_digest` | The pushed image's digest (`sha256:…`), the one that was signed and attested. Empty when `push: false`. Also written to the job summary as `<repo>@<digest>`. Read it here to run or pin the image **by digest, never by tag**. With provenance on (the default) it is an **image index**: the linux/arm64 manifest plus an attestation manifest. |
+| `image_digest_arm64` | The pushed **linux/arm64 image manifest**'s digest (`sha256:…`): the single-architecture image inside `image_digest`'s index, the one that was tested, scanned and verified. It is written only after the check that the pushed manifest is the tested one. Empty when `push: false`. **Use it where a runtime refuses an image index, such as AWS Lambda** ("Lambda does not support functions that use multi-architecture container images"). The signature and SBOM attestation are on `image_digest`, so verify `image_digest` (for example with `verify-signatures.yml`), then deploy `image_digest_arm64`. |
 
 ---
 
