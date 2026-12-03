@@ -11,9 +11,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 ### Added
 
 - **`docker-release.yml`: an `image_digest_arm64` output**, the pushed linux/arm64 image **manifest** digest (ORCA, 2026-12-03; for `tf-aws-lambda-scheduled`, since Lambda refuses an image index).
-  - `image_digest` is unchanged: it is still the index digest, which is the one signed and attested.
+  - `image_digest` is unchanged: it is still the index digest, signed and attested as before.
+  - **The arm64 manifest is signed and SBOM-attested too** (new steps "Sign the arm64 image" and "Attest SBOM on the arm64 image", in both jobs, under the same `sign` / `sbom` switches, before the release tag). A deploy gate verifies the digest it deploys (PROOF on #33: verifying the index and deploying the child binds nothing at the consumer).
   - The new value is the manifest the "pushed image is the tested image" step already selects and checks. It is written only after that check, in both the build job and the push job.
-  - **Tests:** `tests/arm64-digest.py` checks the wiring (A1–A3), then runs the step body by path against manifests captured from a docker-release-shaped push (B1–B5: index, bare manifest, tested-differs, two arm64 entries, none), and catches 8/8 mutants.
+  - **Tests:** `tests/arm64-digest.py` checks the wiring (A1–A3), then runs the step body by path against manifests captured from a docker-release-shaped push (B1–B5: index, bare manifest, tested-differs, two arm64 entries, none), and catches 20/20 mutants (one per new step and per wiring property).
+  - **End to end, keyless:** test.yml's new `sign-arm64` job pushes the docker-release way to a throwaway registry, runs docker-release's own tested-manifest step and the same sign/attest actions on both digests, then checks them with cosign v3.1.4 exactly as `verify-signatures.yml` does: both pass; a wrong identity, a wrong issuer and an unsigned image fail (`tests/sign-arm64-verify.sh`).
 
 - **`verify-signatures.yml`: a deploy gate on signed, attested, digest-pinned images** (Eric, 2026-11-29; FB CE-2026-11-29-12: "SBE owns it, FB calls it").
   - **Inputs:** a committed signer map (repository → issuer + exact identities, no regexp), the rendered manifests to scan (`paths`), `banned_digests`, and a read-only ECR `role_arn`.

@@ -11,7 +11,13 @@ Structure:
   A1 the workflow output is exactly build's || push's image_digest_arm64;
   A2 in both `build` and `push`, the job output is exactly steps.pushed_manifest.outputs.manifest,
      the step with that id is "The pushed image is the tested image", and image_digest is unchanged;
-  A3 the two jobs' step bodies are identical, and the output is written AFTER the tested check.
+  A3 the two jobs' step bodies are identical, and the output is written AFTER the tested check;
+  A4 in both jobs, "Sign the arm64 image" and "Attest SBOM on the arm64 image" exist exactly once,
+     use the same action@version and the same `if` as the index's "Sign image" / "Attest SBOM",
+     take image-ref <repo>@steps.pushed_manifest.outputs.manifest (and the index attest's sbom-file),
+     and run after the tested check and before "Tag the release" (the tag still lands last);
+  A5 test.yml's `sign-arm64` job runs those four steps with the SAME action@version as docker-release,
+     so the end-to-end signing test exercises what releases run.
 Behaviour: the step body runs, by path, with `docker` stubbed to print a real manifest captured
 from a docker-release-shaped push (buildx, linux/arm64, provenance default, push-by-digest):
   B1 index (arm64 + attestation), tested == its arm64 child  -> exit 0, manifest = the child;
@@ -20,6 +26,7 @@ from a docker-release-shaped push (buildx, linux/arm64, provenance default, push
   B4 an index with two linux/arm64 entries                    -> exit 1, NO manifest written;
   B5 an index with no linux/arm64 entry                       -> exit 1, NO manifest written.
 Then each structural property is broken in a copy, and each break must be caught.
+The real signing is exercised end to end by test.yml's `sign-arm64` job (keyless, local registry).
 
 Run: python3 tests/arm64-digest.py
 """
@@ -35,6 +42,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+TEST_WF = ROOT / ".github" / "workflows" / "test.yml"
 WF = ROOT / ".github" / "workflows" / "docker-release.yml"
 FX = ROOT / "tests" / "fixtures" / "arm64-digest"
 STEP = "The pushed image is the tested image"
@@ -43,6 +51,8 @@ OUT_WF = "${{ jobs.build.outputs.image_digest_arm64 || jobs.push.outputs.image_d
 OUT_JOB = "${{ steps.pushed_manifest.outputs.manifest }}"
 DIGEST_WF = "${{ jobs.build.outputs.image_digest || jobs.push.outputs.image_digest }}"
 DIGEST_JOB = "${{ steps.push.outputs.digest }}"
+CHILD_REF = "${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}"
+PAIRS = (("Sign image", "Sign the arm64 image"), ("Attest SBOM", "Attest SBOM on the arm64 image"))
 
 
 def load():
@@ -87,8 +97,38 @@ def structure(wf):
         write = run.find(WRITE)
         if check < 0 or close < 0 or write < 0 or not (check < close < write) or run.count(WRITE) != 1:
             problems.append(f"A3 {name}: the output is not written once, after the tested check")
+        names = [x.get("name") for x in job.get("steps") or []]
+        for index_name, child_name in PAIRS:
+            if names.count(child_name) != 1 or names.count(index_name) != 1:
+                problems.append(f"A4 {name}: '{child_name}' and '{index_name}' must each appear exactly once")
+                continue
+            idx, ch = step(job, index_name), step(job, child_name)
+            if ch.get("uses") != idx.get("uses") or ch.get("if") != idx.get("if"):
+                problems.append(f"A4 {name}: '{child_name}' must use the same action and `if` as '{index_name}'")
+            w = ch.get("with") or {}
+            if w.get("image-ref") != CHILD_REF:
+                problems.append(f"A4 {name}: '{child_name}' image-ref is not {CHILD_REF}")
+            if "sbom-file" in (idx.get("with") or {}) and w.get("sbom-file") != idx["with"]["sbom-file"]:
+                problems.append(f"A4 {name}: '{child_name}' sbom-file differs from the index's")
+            if set(w) != set(idx.get("with") or {}):
+                problems.append(f"A4 {name}: '{child_name}' takes different inputs from '{index_name}'")
+            if "Tag the release" not in names or not (names.index(STEP) < names.index(child_name) < names.index("Tag the release")):
+                problems.append(f"A4 {name}: '{child_name}' must run after the tested check and before the tag")
     if len(bodies) == 2 and bodies[0] != bodies[1]:
         problems.append("A3 the build and push step bodies differ")
+    return problems
+
+
+def e2e(wf, test_wf):
+    """A5: the e2e job uses exactly docker-release's sign/attest actions."""
+    problems = []
+    job = (test_wf.get("jobs") or {}).get("sign-arm64") or {}
+    for pair in PAIRS:
+        for n in pair:
+            want = {step(wf["jobs"][j], n).get("uses") for j in ("build", "push") if step(wf["jobs"][j], n)}
+            got = step(job, n)
+            if got is None or len(want) != 1 or got.get("uses") not in want:
+                problems.append(f"A5 test.yml sign-arm64: '{n}' does not use docker-release's {sorted(want)}")
     return problems
 
 
@@ -177,6 +217,30 @@ def mutants(wf):
     def m_digest_changed(w):
         w["jobs"]["build"]["outputs"]["image_digest"] = OUT_JOB
 
+    def drop(j, n):
+        def f(w):
+            w["jobs"][j]["steps"] = [x for x in w["jobs"][j]["steps"] if x.get("name") != n]
+        return f
+
+    def setw(j, n, k, v):
+        def f(w):
+            step(w["jobs"][j], n)["with"][k] = v
+        return f
+
+    def seti(j, n, k, v):
+        def f(w):
+            step(w["jobs"][j], n)[k] = v
+        return f
+
+    def after_tag(j, n):
+        def f(w):
+            st = w["jobs"][j]["steps"]
+            x = step(w["jobs"][j], n)
+            st.remove(x)
+            st.insert([y.get("name") for y in st].index("Tag the release") + 1, x)
+        return f
+
+    INDEX_REF = "${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}"
     return [
         ("M1 workflow output reads only build's", m_wf_out),
         ("M2 workflow output is the index digest", m_wf_index),
@@ -186,18 +250,33 @@ def mutants(wf):
         ("M6 written before the tested check", m_write_before),
         ("M7 writes the pushed (index) digest", m_write_pushed),
         ("M8 image_digest changed", m_digest_changed),
+        ("M9 build: no 'Sign the arm64 image'", drop("build", "Sign the arm64 image")),
+        ("M10 push: no 'Sign the arm64 image'", drop("push", "Sign the arm64 image")),
+        ("M11 build: no 'Attest SBOM on the arm64 image'", drop("build", "Attest SBOM on the arm64 image")),
+        ("M12 push: no 'Attest SBOM on the arm64 image'", drop("push", "Attest SBOM on the arm64 image")),
+        ("M13 push: the arm64 sign signs the index", setw("push", "Sign the arm64 image", "image-ref", INDEX_REF)),
+        ("M14 build: the arm64 attest attests the index", setw("build", "Attest SBOM on the arm64 image", "image-ref", INDEX_REF)),
+        ("M15 build: the arm64 sign never runs", seti("build", "Sign the arm64 image", "if", "false")),
+        ("M16 push: the arm64 attest has another sbom-file", setw("push", "Attest SBOM on the arm64 image", "sbom-file", "${{ steps.sbom.outputs.sbom-file }}")),
+        ("M17 build: the arm64 sign uses another action version", seti("build", "Sign the arm64 image", "uses", "sbe-devops/security-actions/.github/actions/sign@v0.3.0")),
+        ("M18 push: the arm64 sign runs after the tag", after_tag("push", "Sign the arm64 image")),
+        ("M19 build: the arm64 attest runs after the tag", after_tag("build", "Attest SBOM on the arm64 image")),
+        ("M20 both jobs move the arm64 sign to another version (the e2e test no longer matches)",
+         lambda w: [seti(j, n, "uses", "sbe-devops/security-actions/.github/actions/sign@v0.9.9")(w)
+                    for j in ("build", "push") for n in ("Sign image", "Sign the arm64 image")]),
     ]
 
 
 def main():
     wf = load()
+    test_wf = yaml.safe_load(TEST_WF.read_text())
     failed = False
-    print("== structure (A1-A3)")
-    for p in structure(wf) or []:
+    print("== structure (A1-A5)")
+    for p in structure(wf) + e2e(wf, test_wf):
         print(f"  🔴 {p}")
         failed = True
     if not failed:
-        print("  ✅ A1-A3 hold")
+        print("  ✅ A1-A5 hold")
     print("== behaviour (B1-B5), the step body run by path against captured manifests")
     body = step(wf["jobs"]["build"], STEP)["run"]
     for p in behaviour(body):
@@ -207,7 +286,7 @@ def main():
     for name, mutate in mutants(wf):
         w = copy.deepcopy(wf)
         mutate(w)
-        caught = structure(w)
+        caught = structure(w) + e2e(w, test_wf)
         if name.startswith("M7"):
             caught = caught + behaviour(step(w["jobs"]["build"], STEP)["run"])
         if caught:

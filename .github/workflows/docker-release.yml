@@ -153,8 +153,9 @@ on:
         description: >
           The digest of the pushed linux/arm64 image MANIFEST (sha256:...): the single-architecture
           image inside image_digest's index, the one that was tested, scanned and verified. Empty
-          when push is false. Use it where a runtime refuses an image index (AWS Lambda). The
-          signature and attestations are on image_digest, so verify image_digest, then deploy this.
+          when push is false. Use it where a runtime refuses an image index (AWS Lambda). It is
+          signed and SBOM-attested in its own right, by the same identity as image_digest, so a deploy
+          gate verifies this digest, the one that runs.
         value: ${{ jobs.build.outputs.image_digest_arm64 || jobs.push.outputs.image_digest_arm64 }}
 
 env:
@@ -511,6 +512,23 @@ jobs:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}
           sbom-file: ${{ steps.sbom.outputs.sbom-file }}
 
+      # The linux/arm64 image MANIFEST is what a runtime that refuses an index (AWS Lambda) runs, so it is
+      # signed and attested too, in this job, by the same identity as the index. A deploy gate then
+      # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
+      # binds nothing, because whoever sets the deployed digest can substitute another child).
+      - name: Sign the arm64 image
+        if: (inputs.push && inputs.sign) && inputs.verify_command == ''
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+
+      - name: Attest SBOM on the arm64 image
+        if: (inputs.push && inputs.sbom) && inputs.verify_command == ''
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+          sbom-file: ${{ steps.sbom.outputs.sbom-file }}
+
       # 🔑 The release TAG lands LAST (v0.13.2). The push is by digest, so until here the tag doesn't exist:
       # a tested-manifest mismatch, or a failed signature or attestation, leaves nothing tagged, and a re-run
       # can reuse the tag even on an immutable repository. (mcp-gateway v0.1.0: the old order tagged first,
@@ -791,6 +809,23 @@ jobs:
         uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}
+          sbom-file: ${{ steps.sbom_file.outputs.path }}
+
+      # The linux/arm64 image MANIFEST is what a runtime that refuses an index (AWS Lambda) runs, so it is
+      # signed and attested too, in this job, by the same identity as the index. A deploy gate then
+      # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
+      # binds nothing, because whoever sets the deployed digest can substitute another child).
+      - name: Sign the arm64 image
+        if: inputs.push && inputs.sign
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+
+      - name: Attest SBOM on the arm64 image
+        if: inputs.push && inputs.sbom
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
           sbom-file: ${{ steps.sbom_file.outputs.path }}
 
       # 🔑 The release TAG lands LAST (v0.13.2). The push is by digest, so until here the tag doesn't exist:
