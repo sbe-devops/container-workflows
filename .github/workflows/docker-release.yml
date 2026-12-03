@@ -482,7 +482,7 @@ jobs:
             if .manifests then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest]
             else [$self] end | if length == 1 then .[0] else error("expected one linux/arm64 manifest, found \(length)") end')"
           if [ "$child" != "$TESTED" ]; then
-            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved or a cache miss). Nothing was signed or tagged: the release tag is still free, so re-run."
+            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved, a cache miss, or the build context/workspace changed between builds). Nothing was signed or tagged: the release tag is still free, so re-run."
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
@@ -744,7 +744,7 @@ jobs:
             if .manifests then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest]
             else [$self] end | if length == 1 then .[0] else error("expected one linux/arm64 manifest, found \(length)") end')"
           if [ "$child" != "$TESTED" ]; then
-            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved or a cache miss). Nothing was signed or tagged: the release tag is still free, so re-run."
+            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved, a cache miss, or the build context/workspace changed between builds). Nothing was signed or tagged: the release tag is still free, so re-run."
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"

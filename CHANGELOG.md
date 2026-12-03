@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ## [Unreleased]
 
+### Changed
+
+- **`docker-release.yml`: the "pushed manifest is NOT the tested one" error now names the third cause,** "the build context/workspace changed between builds" (FB CE-2026-12-01-02 (2)). FB's api build context grew from 3.47 MB to 1.86 GB between the two builds, because scan@v0.4.1 (v0.13.2) cached Trivy in the workspace. The old text named only "base moved or a cache miss". scan@v0.5.3 (v0.13.3+) caches in `runner.temp`. Text only; no behavior change.
+
 ### Added
 
 - **`image-mirror.yml`: `trivyignore`, a checked waiver for a third-party CVE no upstream release fixes yet** (ruling (b) step 2, ORCA 2026-12-03).
