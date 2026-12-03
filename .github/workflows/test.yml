@@ -226,6 +226,132 @@ jobs:
 
   # verify-signatures.yml's own step bytes, against fixtures and a stub cosign that refuses any call not
   # pinned exactly; then a mutant per check.
+  # docker-release's image_digest_arm64 output: the tested linux/arm64 manifest, never the index.
+  arm64-digest:
+    name: docker-release arm64 manifest digest (structure, step body, mutants)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tests/arm64-digest.py
+
+  # ...and the real signing, end to end (PROOF on #33): docker-release's own sign/attest actions run on
+  # BOTH the index and its linux/arm64 manifest, pushed the docker-release way to a throwaway registry,
+  # then cosign checks each the way verify-signatures.yml does, and the controls must FAIL.
+  # id-token is for keyless signing only (Fulcio + the public Rekor log; this repo is public). No cloud
+  # role trusts it: sbe-csi-ci-pull needs repo csi-* AND a container-workflows TAG job_workflow_ref.
+  sign-arm64:
+    name: the arm64 manifest is signed and attested (keyless, local registry)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    services:
+      registry:
+        image: public.ecr.aws/docker/library/registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c # 3
+        ports:
+          - 5000:5000
+    env:
+      REPO: localhost:5000/sbe/arm64-sign-test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+
+      # docker-release's push shape: linux/arm64, provenance at its default, by digest. FROM scratch, so
+      # no base image is pulled. A second, different image is the unsigned control.
+      - name: Push an image the docker-release way, and an unsigned control
+        id: push
+        run: |
+          set -euo pipefail
+          ctx="$RUNNER_TEMP/ctx"; mkdir -p "$ctx"
+          for which in signed unsigned; do
+            printf '%s\n' "$which" > "$ctx/which"
+            printf 'FROM scratch\nCOPY which /which\n' > "$ctx/Dockerfile"
+            docker buildx build --platform linux/arm64 \
+              --output "type=image,name=${REPO},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true" \
+              --metadata-file "$RUNNER_TEMP/$which.json" "$ctx"
+            echo "$which=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/$which.json")" >> "$GITHUB_OUTPUT"
+          done
+          idx="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/signed.json")"
+          # TESTED, read independently of the step under test.
+          tested="$(docker buildx imagetools inspect --raw "${REPO}@${idx}" | jq -r '[.manifests[] | select(.platform.architecture == "arm64") | .digest] | if length == 1 then .[0] else error("arm64 entries: \(length)") end')"
+          echo "tested=${tested}" >> "$GITHUB_OUTPUT"
+          echo "index ${idx}, arm64 ${tested}"
+
+      # docker-release's own step body, read from the workflow file and run by path.
+      - name: The pushed image is the tested image (docker-release's step)
+        id: pushed_manifest
+        env:
+          REPO_URL: ${{ env.REPO }}
+          TESTED: ${{ steps.push.outputs.tested }}
+          PUSHED: ${{ steps.push.outputs.signed }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/body.sh" <<'PY'
+          import sys, yaml
+          w = yaml.safe_load(open(".github/workflows/docker-release.yml"))
+          st = [s for s in w["jobs"]["push"]["steps"] if s.get("id") == "pushed_manifest"]
+          assert len(st) == 1, st
+          open(sys.argv[1], "w").write(st[0]["run"])
+          PY
+          bash "$RUNNER_TEMP/body.sh"
+
+      - name: A CycloneDX SBOM to attest
+        id: sbom
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/sbom.cdx.json"
+          printf '%s\n' '{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[]}' > "$f"
+          echo "path=$f" >> "$GITHUB_OUTPUT"
+
+      # The same actions, at the same versions, as docker-release's four steps (tests/arm64-digest.py A5).
+      - name: Sign image
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ env.REPO }}@${{ steps.push.outputs.signed }}
+      - name: Attest SBOM
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ env.REPO }}@${{ steps.push.outputs.signed }}
+          sbom-file: ${{ steps.sbom.outputs.path }}
+      - name: Sign the arm64 image
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ env.REPO }}@${{ steps.pushed_manifest.outputs.manifest }}
+      - name: Attest SBOM on the arm64 image
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ env.REPO }}@${{ steps.pushed_manifest.outputs.manifest }}
+          sbom-file: ${{ steps.sbom.outputs.path }}
+
+      # The verifier verify-signatures.yml runs: cosign v3.1.4, pinned by checksum.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - name: cosign is v3.1.4, by checksum
+        run: |
+          set -euo pipefail
+          want=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2
+          got="$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::cosign hashes to $got, not v3.1.4's $want"; exit 1; }
+
+      - name: Both digests verify; wrong identity, wrong issuer and unsigned fail
+        env:
+          INDEX: ${{ steps.push.outputs.signed }}
+          CHILD: ${{ steps.pushed_manifest.outputs.manifest }}
+          UNSIGNED: ${{ steps.push.outputs.unsigned }}
+        run: bash tests/sign-arm64-verify.sh
+
   verify-signatures:
     name: verify-signatures (cases, mutants)
     runs-on: ubuntu-24.04-arm
@@ -242,7 +368,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:
