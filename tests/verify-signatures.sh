@@ -177,6 +177,12 @@ fixture "$tmp/repo"; set_src "$R2" "\"$SRC2\""
 printf '%s\n' "sig $R1@$D1 $ID_REL $ISS $SRC1" "att $R1@$D1 $ID_REL $ISS $SRC1" \
               "sig $R2@$D2 $ID_PRO $ISS $SRC2" "att $R2@$D2 $ID_PRO $ISS sbe-devops/other" > "$tmp/sigdb"
 expect_fail "wrong repository on the attestation only" "cyclonedx attestation by $ID_PRO"
+# A prefix is not a match (PROOF on #36): built in `<repo>-evil`, pinned to `<repo>`. The stub compares
+# exactly, as cosign does; test.yml sign-arm64 measures the real compare.
+fixture "$tmp/repo"; set_src "$R2" "\"$SRC2\""
+printf '%s\n' "sig $R1@$D1 $ID_REL $ISS $SRC1" "att $R1@$D1 $ID_REL $ISS $SRC1" \
+              "sig $R2@$D2 $ID_PRO $ISS $SRC2-evil" "att $R2@$D2 $ID_PRO $ISS $SRC2-evil" > "$tmp/sigdb"
+expect_fail "a prefix-extended repository: built in $SRC2-evil, pinned to $SRC2" "signature by $ID_PRO: Error: no matching signatures"
 
 fixture "$tmp/repo"; set_src "$R2" '"https://github.com/sbe-devops/mcp-gateway"'
 expect_fail "a repository given as a URL" "repository must be <owner>/<repo>"

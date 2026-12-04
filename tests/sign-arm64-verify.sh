@@ -8,6 +8,10 @@
 # on a real Fulcio certificate: --certificate-github-workflow-repository with this run's repository passes on
 # the signature AND the attestation; another repository fails on both; and the comparison is exact, so a
 # differently-cased owner fails too (GitHub treats names case-insensitively; the certificate does not).
+# And no PREFIX match in either direction (PROOF on #36): a certificate from `<repo>-evil` must not pass a
+# pin of `<repo>`. Measured both ways here, since this run's certificate is fixed: pinning a truncation of
+# this repository (the certificate extends the pin) and pinning this repository plus `-evil` (the pin
+# extends the certificate) must each fail, on the signature and the attestation.
 #
 # env: REPO (registry/repository), INDEX, CHILD, UNSIGNED (sha256 digests),
 #      GITHUB_WORKFLOW_REF (set by the runner: the identity this job signed as),
@@ -53,15 +57,22 @@ check fail "CHILD signature, wrong issuer" verify "${LAYOUT[@]}" --certificate-i
 # The source repository (cosign's GitHub Workflow Repository extension, 1.3.6.1.4.1.57264.1.5).
 SRC=(--certificate-github-workflow-repository "$GITHUB_REPOSITORY")
 WRONG_SRC=(--certificate-github-workflow-repository "${GITHUB_REPOSITORY%%/*}/not-${GITHUB_REPOSITORY#*/}")
+SHORT_SRC=(--certificate-github-workflow-repository "${GITHUB_REPOSITORY%?}")
+EVIL_SRC=(--certificate-github-workflow-repository "${GITHUB_REPOSITORY}-evil")
 CASE_SRC=(--certificate-github-workflow-repository "$(printf '%s' "${GITHUB_REPOSITORY%%/*}" | tr '[:lower:]' '[:upper:]')/${GITHUB_REPOSITORY#*/}")
 check pass "CHILD signature, exact identity + this repository" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${SRC[@]}" "$ref"
 check pass "CHILD attestation, exact identity + this repository" verify-attestation --type cyclonedx "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${SRC[@]}" "$ref"
 check fail "CHILD signature, exact identity + ANOTHER repository" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${WRONG_SRC[@]}" "$ref"
 check fail "CHILD attestation, exact identity + ANOTHER repository" verify-attestation --type cyclonedx "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${WRONG_SRC[@]}" "$ref"
+for kind in verify verify-attestation; do
+  t=(); [ "$kind" = verify ] || t=(--type cyclonedx)
+  check fail "CHILD $kind, pin is a PREFIX of the certificate's repository (${GITHUB_REPOSITORY%?})" "$kind" ${t[@]+"${t[@]}"} "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${SHORT_SRC[@]}" "$ref"
+  check fail "CHILD $kind, pin EXTENDS the certificate's repository (${GITHUB_REPOSITORY}-evil)" "$kind" ${t[@]+"${t[@]}"} "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${EVIL_SRC[@]}" "$ref"
+done
 check fail "CHILD signature, this repository with the owner upper-cased" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "${CASE_SRC[@]}" "$ref"
 ref="${REPO}@${UNSIGNED}"
 check fail "UNSIGNED image (control), exact identity" verify "${LAYOUT[@]}" --certificate-identity "$IDENT" --certificate-oidc-issuer "$ISSUER" "$ref"
 
 if [ "$bad" -ne 0 ]; then echo "🔴 $bad case(s) wrong"; exit 1; fi
 echo "✅ both digests verify by the exact identity; wrong identity, wrong issuer and unsigned all fail"
-echo "✅ the source repository binds the signature and the attestation; another repository and a re-cased one fail"
+echo "✅ the source repository binds the signature and the attestation; another, a re-cased and a prefix-related repository all fail"
