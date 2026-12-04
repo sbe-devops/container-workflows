@@ -352,6 +352,49 @@ jobs:
           UNSIGNED: ${{ steps.push.outputs.unsigned }}
         run: bash tests/sign-arm64-verify.sh
 
+  # docker-release signs the arm64 child only when it is not the index (a provenance-off push is a bare
+  # manifest, already signed as the index). The guard is an expression, so it is evaluated here, on a real
+  # runner, with the same step ids; tests/arm64-digest.py A6 holds the probe's `if` equal to docker-release's.
+  child-sign-guard:
+    name: "the arm64 sign is skipped when the child is the index (${{ matrix.want }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - child_is_index: true
+            want: skipped
+          - child_is_index: false
+            want: ran
+    steps:
+      - name: The pushed digest
+        id: push
+        run: echo "digest=sha256:$(printf '%064d' 1)" >> "$GITHUB_OUTPUT"
+      - name: The tested arm64 manifest
+        id: pushed_manifest
+        env:
+          SAME: ${{ matrix.child_is_index }}
+        run: |
+          set -euo pipefail
+          if [ "$SAME" = true ]; then d="$(printf '%064d' 1)"; else d="$(printf '%064d' 2)"; fi
+          echo "manifest=sha256:${d}" >> "$GITHUB_OUTPUT"
+      - name: Guarded like the arm64 sign
+        id: probe
+        if: steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
+        run: echo "the guard let the step run"
+      - name: The guard decided as expected
+        env:
+          WANT: ${{ matrix.want }}
+          OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          set -euo pipefail
+          case "$WANT:$OUTCOME" in
+            skipped:skipped|ran:success) echo "✓ want $WANT, the probe was $OUTCOME" ;;
+            *) echo "::error::want $WANT, but the probe was '$OUTCOME'"; exit 1 ;;
+          esac
+
   verify-signatures:
     name: verify-signatures (cases, mutants)
     runs-on: ubuntu-24.04-arm
@@ -368,7 +411,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64, child-sign-guard]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:

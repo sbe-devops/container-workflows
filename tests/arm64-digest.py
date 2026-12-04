@@ -13,11 +13,15 @@ Structure:
      the step with that id is "The pushed image is the tested image", and image_digest is unchanged;
   A3 the two jobs' step bodies are identical, and the output is written AFTER the tested check;
   A4 in both jobs, "Sign the arm64 image" and "Attest SBOM on the arm64 image" exist exactly once,
-     use the same action@version and the same `if` as the index's "Sign image" / "Attest SBOM",
+     use the same action@version as the index's "Sign image" / "Attest SBOM", and the index's `if`
+     plus exactly ` && <GUARD>` (the child is not the index: a provenance-off push is a bare manifest,
+     already signed above, and re-signing it re-pushes a tag an immutable repository refuses),
      take image-ref <repo>@steps.pushed_manifest.outputs.manifest (and the index attest's sbom-file),
      and run after the tested check and before "Tag the release" (the tag still lands last);
   A5 test.yml's `sign-arm64` job runs those four steps with the SAME action@version as docker-release,
-     so the end-to-end signing test exercises what releases run.
+     so the end-to-end signing test exercises what releases run;
+  A6 test.yml's `child-sign-guard` job evaluates exactly GUARD on a real runner, for a child equal to
+     and different from the index, and asserts the step is skipped / runs.
 Behaviour: the step body runs, by path, with `docker` stubbed to print a real manifest captured
 from a docker-release-shaped push (buildx, linux/arm64, provenance default, push-by-digest):
   B1 index (arm64 + attestation), tested == its arm64 child  -> exit 0, manifest = the child;
@@ -52,6 +56,7 @@ OUT_JOB = "${{ steps.pushed_manifest.outputs.manifest }}"
 DIGEST_WF = "${{ jobs.build.outputs.image_digest || jobs.push.outputs.image_digest }}"
 DIGEST_JOB = "${{ steps.push.outputs.digest }}"
 CHILD_REF = "${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}"
+GUARD = "steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest"
 PAIRS = (("Sign image", "Sign the arm64 image"), ("Attest SBOM", "Attest SBOM on the arm64 image"))
 
 
@@ -103,8 +108,11 @@ def structure(wf):
                 problems.append(f"A4 {name}: '{child_name}' and '{index_name}' must each appear exactly once")
                 continue
             idx, ch = step(job, index_name), step(job, child_name)
-            if ch.get("uses") != idx.get("uses") or ch.get("if") != idx.get("if"):
-                problems.append(f"A4 {name}: '{child_name}' must use the same action and `if` as '{index_name}'")
+            if ch.get("uses") != idx.get("uses"):
+                problems.append(f"A4 {name}: '{child_name}' must use the same action as '{index_name}'")
+            # Appending a conjunct is only the index's condition AND the guard if the index's has no `||`.
+            if "||" in str(idx.get("if")) or ch.get("if") != f"{idx.get('if')} && {GUARD}":
+                problems.append(f"A4 {name}: '{child_name}' `if` is not '{index_name}'s plus ' && {GUARD}'")
             w = ch.get("with") or {}
             if w.get("image-ref") != CHILD_REF:
                 problems.append(f"A4 {name}: '{child_name}' image-ref is not {CHILD_REF}")
@@ -120,8 +128,13 @@ def structure(wf):
 
 
 def e2e(wf, test_wf):
-    """A5: the e2e job uses exactly docker-release's sign/attest actions."""
+    """A5: the e2e job uses exactly docker-release's sign/attest actions. A6: the guard job evaluates GUARD."""
     problems = []
+    g = (test_wf.get("jobs") or {}).get("child-sign-guard") or {}
+    cases = {(c.get("child_is_index"), c.get("want")) for c in (((g.get("strategy") or {}).get("matrix") or {}).get("include") or [])}
+    probe = step(g, "Guarded like the arm64 sign")
+    if probe is None or probe.get("if") != GUARD or cases != {(True, "skipped"), (False, "ran")}:
+        problems.append(f"A6 test.yml child-sign-guard: the probe's `if` is not exactly {GUARD!r}, or the cases are not child==index->skipped and child!=index->ran")
     job = (test_wf.get("jobs") or {}).get("sign-arm64") or {}
     for pair in PAIRS:
         for n in pair:
@@ -264,6 +277,26 @@ def mutants(wf):
         ("M20 both jobs move the arm64 sign to another version (the e2e test no longer matches)",
          lambda w: [seti(j, n, "uses", "sbe-devops/security-actions/.github/actions/sign@v0.9.9")(w)
                     for j in ("build", "push") for n in ("Sign image", "Sign the arm64 image")]),
+        ("M21 push: the arm64 sign drops the child!=index guard", seti("push", "Sign the arm64 image", "if", "inputs.push && inputs.sign")),
+        ("M22 build: the arm64 attest's guard is inverted (==)", lambda w: seti("build", "Attest SBOM on the arm64 image", "if",
+         step(w["jobs"]["build"], "Attest SBOM on the arm64 image")["if"].replace(" != steps.push", " == steps.push"))(w)),
+        ("M23 build: the guard compares the tested manifest (never differs, so never signs)", lambda w: seti("build", "Sign the arm64 image", "if",
+         step(w["jobs"]["build"], "Sign the arm64 image")["if"].replace("steps.push.outputs.digest", "steps.tested.outputs.manifest"))(w)),
+        ("M24 push: the guard is ORed in (signs whenever the index condition fails too)", lambda w: seti("push", "Attest SBOM on the arm64 image", "if",
+         f"inputs.push && inputs.sbom || {GUARD}")(w)),
+    ]
+
+
+def test_mutants():
+    def probe(t):
+        return step(t["jobs"]["child-sign-guard"], "Guarded like the arm64 sign")
+
+    def cases(t):
+        return t["jobs"]["child-sign-guard"]["strategy"]["matrix"]["include"]
+    return [
+        ("T1 the probe's `if` is not docker-release's guard", lambda t: probe(t).__setitem__("if", GUARD.replace("!=", "=="))),
+        ("T2 the child==index case expects 'ran'", lambda t: [c.__setitem__("want", "ran") for c in cases(t) if c["child_is_index"]]),
+        ("T3 only one case", lambda t: cases(t).pop()),
     ]
 
 
@@ -294,6 +327,13 @@ def main():
         else:
             print(f"  🔴 {name}: NOT caught")
             failed = True
+    print("== test.yml mutants (A6): each must be caught")
+    for name, mutate in test_mutants():
+        t = copy.deepcopy(test_wf)
+        mutate(t)
+        caught = e2e(wf, t)
+        print(f"  ✅ {name}: caught ({caught[0]})" if caught else f"  🔴 {name}: NOT caught")
+        failed = failed or not caught
     print("🔴 FAIL" if failed else "✅ PASS")
     return 1 if failed else 0
 

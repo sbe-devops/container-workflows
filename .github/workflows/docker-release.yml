@@ -516,14 +516,17 @@ jobs:
       # signed and attested too, in this job, by the same identity as the index. A deploy gate then
       # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
       # binds nothing, because whoever sets the deployed digest can substitute another child).
+      # Only when the child is NOT the index: with provenance off the push is a bare manifest, already
+      # signed and attested above, and a second signature of the same digest re-pushes its `.sig`/`.att`
+      # tag, which an IMMUTABLE repository refuses (PROOF 🟡 on #33).
       - name: Sign the arm64 image
-        if: (inputs.push && inputs.sign) && inputs.verify_command == ''
+        if: (inputs.push && inputs.sign) && inputs.verify_command == '' && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
         uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
 
       - name: Attest SBOM on the arm64 image
-        if: (inputs.push && inputs.sbom) && inputs.verify_command == ''
+        if: (inputs.push && inputs.sbom) && inputs.verify_command == '' && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
         uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
@@ -815,14 +818,17 @@ jobs:
       # signed and attested too, in this job, by the same identity as the index. A deploy gate then
       # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
       # binds nothing, because whoever sets the deployed digest can substitute another child).
+      # Only when the child is NOT the index: with provenance off the push is a bare manifest, already
+      # signed and attested above, and a second signature of the same digest re-pushes its `.sig`/`.att`
+      # tag, which an IMMUTABLE repository refuses (PROOF 🟡 on #33).
       - name: Sign the arm64 image
-        if: inputs.push && inputs.sign
+        if: inputs.push && inputs.sign && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
         uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
 
       - name: Attest SBOM on the arm64 image
-        if: inputs.push && inputs.sbom
+        if: inputs.push && inputs.sbom && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
         uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
