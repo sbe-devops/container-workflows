@@ -15,7 +15,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 ### Fixed
 
 - **`docker-release.yml`: the arm64 image is signed and attested only when it is not the index** (PROOF 🟡 on #33). With provenance off the push is a bare manifest, so `image_digest_arm64` equals `image_digest`, which "Sign image" / "Attest SBOM" already covered; signing it again re-pushed the same `.sig`/`.att` tag, which an immutable repository refuses. "Sign the arm64 image" and "Attest SBOM on the arm64 image" now add `&& steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest` to their `if`, in both jobs. The default (provenance on) is unchanged: the child differs from the index and is signed in its own right.
-  - **Tests:** `tests/arm64-digest.py` A4 requires exactly the index's `if` plus that guard (mutants M21–M24: dropped, inverted, compared to the tested manifest, ORed in). The new test.yml job `child-sign-guard` evaluates the guard on a real runner for a child equal to and different from the index (skipped / ran), and A6 holds its probe's `if` equal to docker-release's (mutants T1–T3).
+  - **Tests:** `tests/arm64-digest.py` A4 requires exactly the index's `if` plus that guard (mutants M21–M24: dropped, inverted, compared to the tested manifest, ORed in), and pins the index's own "Sign image" / "Attest SBOM" `if` to its literal, so the guard can never reach the only signature a bare-manifest release gets (M25 is PROOF's Y3 on #35: the guard on both index and child, which signs nothing; M26, M27). The new test.yml job `child-sign-guard` evaluates the guard on a real runner for a child equal to and different from the index (skipped / ran), and A6 holds its probe's `if` equal to docker-release's (mutants T1–T3).
 
 ### Added
 

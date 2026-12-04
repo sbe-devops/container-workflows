@@ -15,7 +15,9 @@ Structure:
   A4 in both jobs, "Sign the arm64 image" and "Attest SBOM on the arm64 image" exist exactly once,
      use the same action@version as the index's "Sign image" / "Attest SBOM", and the index's `if`
      plus exactly ` && <GUARD>` (the child is not the index: a provenance-off push is a bare manifest,
-     already signed above, and re-signing it re-pushes a tag an immutable repository refuses),
+     already signed above, and re-signing it re-pushes a tag an immutable repository refuses);
+     and the index's own "Sign image" / "Attest SBOM" `if` is exactly INDEX_IF (no guard there: with
+     the guard on both, a bare-manifest release would be signed by nothing; PROOF Y3 on #35),
      take image-ref <repo>@steps.pushed_manifest.outputs.manifest (and the index attest's sbom-file),
      and run after the tested check and before "Tag the release" (the tag still lands last);
   A5 test.yml's `sign-arm64` job runs those four steps with the SAME action@version as docker-release,
@@ -57,6 +59,14 @@ DIGEST_WF = "${{ jobs.build.outputs.image_digest || jobs.push.outputs.image_dige
 DIGEST_JOB = "${{ steps.push.outputs.digest }}"
 CHILD_REF = "${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}"
 GUARD = "steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest"
+# The index steps' `if`, verbatim. The guard must never reach these: they are the only signature a
+# provenance-off (bare manifest) release gets.
+INDEX_IF = {
+    ("build", "Sign image"): "(inputs.push && inputs.sign) && inputs.verify_command == ''",
+    ("build", "Attest SBOM"): "(inputs.push && inputs.sbom) && inputs.verify_command == ''",
+    ("push", "Sign image"): "inputs.push && inputs.sign",
+    ("push", "Attest SBOM"): "inputs.push && inputs.sbom",
+}
 PAIRS = (("Sign image", "Sign the arm64 image"), ("Attest SBOM", "Attest SBOM on the arm64 image"))
 
 
@@ -108,6 +118,8 @@ def structure(wf):
                 problems.append(f"A4 {name}: '{child_name}' and '{index_name}' must each appear exactly once")
                 continue
             idx, ch = step(job, index_name), step(job, child_name)
+            if idx.get("if") != INDEX_IF[(name, index_name)]:
+                problems.append(f"A4 {name}: '{index_name}' `if` is {idx.get('if')!r}, not {INDEX_IF[(name, index_name)]!r}")
             if ch.get("uses") != idx.get("uses"):
                 problems.append(f"A4 {name}: '{child_name}' must use the same action as '{index_name}'")
             # Appending a conjunct is only the index's condition AND the guard if the index's has no `||`.
@@ -284,6 +296,14 @@ def mutants(wf):
          step(w["jobs"]["build"], "Sign the arm64 image")["if"].replace("steps.push.outputs.digest", "steps.tested.outputs.manifest"))(w)),
         ("M24 push: the guard is ORed in (signs whenever the index condition fails too)", lambda w: seti("push", "Attest SBOM on the arm64 image", "if",
          f"inputs.push && inputs.sbom || {GUARD}")(w)),
+        ("M25 (PROOF Y3) push: the index sign AND the child both gain the guard (a bare release signed by nothing)",
+         lambda w: [seti("push", n, "if", f"inputs.push && inputs.sign && {GUARD}")(w) if n == "Sign image"
+                    else seti("push", n, "if", f"inputs.push && inputs.sign && {GUARD} && {GUARD}")(w)
+                    for n in ("Sign image", "Sign the arm64 image")]),
+        ("M26 build: the index attest gains the guard, the child keeps index + guard",
+         lambda w: [seti("build", "Attest SBOM", "if", f"(inputs.push && inputs.sbom) && inputs.verify_command == '' && {GUARD}")(w),
+                    seti("build", "Attest SBOM on the arm64 image", "if", f"(inputs.push && inputs.sbom) && inputs.verify_command == '' && {GUARD} && {GUARD}")(w)]),
+        ("M27 push: the index sign loses inputs.sign", seti("push", "Sign image", "if", "inputs.push")),
     ]
 
 
