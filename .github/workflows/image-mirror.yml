@@ -65,6 +65,17 @@ on:
         required: false
         type: string
         default: "1"
+      trivyignore:
+        description: >-
+          Optional: the CONTENT (not a path) of a Trivy YAML ignore file for THIS image only, a waiver for a CVE
+          whose fix no upstream RELEASE ships yet. The scan runs as `artifact-origin: third_party`, fixed here and
+          never an input. Every entry's expired_at must be at most 30 DAYS out (checked here: the waiver
+          ruling's cap, tighter than the scan's 90), and security-actions checks every entry before Trivy runs:
+          exactly {id, statement, expired_at}, an exact CVE/GHSA id, a reason, and a date not yet passed (an
+          expired entry fails the scan). Anything else fails. At most 64 KiB.
+        required: false
+        type: string
+        default: ""
       sbom:
         description: Generate a CycloneDX SBOM and attach it as a Cosign attestation after the copy.
         required: false
@@ -129,15 +140,61 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Mirroring ${SOURCE_IMAGE} -> ${ECR_REPOSITORY_URL}:${tag}"
 
+      # The waiver file, written from the caller's input (data, through env: never pasted into the script).
+      # The workspace holds no checkout, so this is the only file in it; the scan checks every entry.
+      - name: Write the ignore file
+        if: inputs.trivy_scan && inputs.trivyignore != ''
+        env:
+          TRIVYIGNORE: ${{ inputs.trivyignore }}
+        run: |
+          set -euo pipefail
+          [ "${#TRIVYIGNORE}" -le 65536 ] || { echo "::error::trivyignore is over 64 KiB"; exit 1; }
+          f="$GITHUB_WORKSPACE/sbe-mirror-ignore.yaml"
+          printf '%s\n' "$TRIVYIGNORE" > "$f"
+          # The waiver ruling caps a third-party waiver at 30 DAYS (ORCA 2026-12-03). security-actions' scan
+          # allows 90 for every consumer, so the mirror's tighter cap is enforced here, before the scan.
+          # Dates are read as check_ignore.py reads them (a YAML date, or a quoted YYYY-MM-DD; today in UTC);
+          # every other rule is the scan's. Anything this can't read fails here, closed.
+          python3 - "$f" <<'PY'
+          import datetime, sys, yaml
+          MAX_DAYS = 30
+          doc = yaml.safe_load(open(sys.argv[1]))
+          vulns = doc.get("vulnerabilities") if isinstance(doc, dict) else None
+          if not isinstance(vulns, list) or not vulns:
+              sys.exit("::error::trivyignore: no vulnerabilities list to check")
+          today = datetime.datetime.now(datetime.timezone.utc).date()
+          bad = 0
+          for i, v in enumerate(vulns):
+              exp = v.get("expired_at") if isinstance(v, dict) else None
+              if isinstance(exp, str):
+                  try:
+                      exp = datetime.date.fromisoformat(exp)
+                  except ValueError:
+                      exp = None
+              if not isinstance(exp, datetime.date) or isinstance(exp, datetime.datetime):
+                  print(f"::error::trivyignore entry {i}: expired_at must be a date (YYYY-MM-DD)"); bad += 1
+              elif (exp - today).days > MAX_DAYS:
+                  print(f"::error::trivyignore entry {i} ({v.get('id')}): expires {exp}, more than {MAX_DAYS} days after {today}. A mirror waiver is at most {MAX_DAYS} days: re-decide and re-date it")
+                  bad += 1
+          if bad:
+              sys.exit(1)
+          print(f"trivyignore: {len(vulns)} entr(y/ies), each expiring within {MAX_DAYS} days")
+          PY
+
       # Scan the UPSTREAM image first — a failing image must never reach the registry.
+      # artifact-origin is `third_party` HERE, a literal: this workflow only ever scans an image someone
+      # else built, so an entry may name a CVE whose fix no upstream release ships yet. No input forwards
+      # it (tests/mirror-origin.py), so a caller can't relax the `built` rule for an image SBE builds.
       - name: Scan upstream image
         if: inputs.trivy_scan
-        uses: sbe-devops/security-actions/.github/actions/scan@v0.5.3
+        uses: sbe-devops/security-actions/.github/actions/scan@v0.7.0
         with:
           image-ref: ${{ inputs.source_image }}
           severity: ${{ inputs.trivy_severity }}
           ignore-unfixed: ${{ inputs.ignore_unfixed }}
           exit-code: ${{ inputs.scan_exit_code }}
+          artifact-origin: third_party
+          trivyignore: ${{ inputs.trivyignore != '' && 'sbe-mirror-ignore.yaml' || '' }}
 
       - name: Check push credentials
         if: inputs.push
