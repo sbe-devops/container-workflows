@@ -14,6 +14,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ### Added
 
+- **`image-mirror.yml`: `trivyignore`, a checked waiver for a third-party CVE no upstream release fixes yet** (ruling (b) step 2, ORCA 2026-12-03).
+  - The input is the **content** of a Trivy YAML ignore file for that one image. It is written from `env:` to the empty workspace, and passed to **security-actions `scan@v0.7.0`**, which checks every entry (`{id, statement, expired_at}`, an exact id, not lapsed) and refuses anything else. **The mirror caps a waiver at 30 days** (the waiver ruling), checked in the write step before the scan; the scan's own ceiling is 90 (PROOF on #34). `tests/mirror-waiver-cap.py` runs that step's own bytes: +30 days passes, +31 fails, quoted dates too, every entry checked, a non-date or a missing list fails closed; 9/9 mutants caught.
+  - The scan runs as **`artifact-origin: third_party`, a literal in this workflow**. No `workflow_call` input forwards it, so a caller can never relax the `built` rule (no waiver for a CVE with a fixed version) for an image SBE builds.
+  - **`tests/mirror-origin.py`** (gated in `test.yml`): a literal origin, `third_party` only in image-mirror, no input named like it, and the file written from `env`. Four mutants each fail it.
+
 - **`docker-release.yml`: an `image_digest_arm64` output**, the pushed linux/arm64 image **manifest** digest (ORCA, 2026-12-03; for `tf-aws-lambda-scheduled`, since Lambda refuses an image index).
   - `image_digest` is unchanged: it is still the index digest, signed and attested as before.
   - **The arm64 manifest is signed and SBOM-attested too** (new steps "Sign the arm64 image" and "Attest SBOM on the arm64 image", in both jobs, under the same `sign` / `sbom` switches, before the release tag). A deploy gate verifies the digest it deploys (PROOF on #33: verifying the index and deploying the child binds nothing at the consumer).
@@ -30,6 +35,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ### Security
 
+- **image-mirror's `scan`: security-actions `v0.5.3` → `v0.7.0`** (it refuses a `.trivyignore*`, `trivy.yaml` or `trivy-secret.yaml` in the workspace, and pins Trivy's ignore and config files, so only the checked `trivyignore` can suppress).
 - **security-actions `v0.4.0` → `v0.4.1`** (all 10 pins: docker-release's `scan`, `sbom`, `sign` ×2, `attest` ×2; image-mirror's `scan`, `sbom`, `sign`, `attest`).
   - **v0.4.1** is security-actions#5: `sign`/`attest` take their inputs through `env:`, and refuse an `image-ref` that isn't `<registry>/<repository>@sha256:<64 hex>` before cosign is installed.
   - **Every call here already passes `<ecr_repository_url>@<digest>`.** image-mirror doesn't check `ecr_repository_url` itself, so v0.4.1's `image-ref` check is now what holds it at the sink.
