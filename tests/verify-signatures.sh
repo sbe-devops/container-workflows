@@ -2,7 +2,8 @@
 # tests/verify-signatures.sh [workflow]: verify-signatures.yml's own step bytes against fixture manifests and a
 # stub cosign, one case per failure mode against a passing control (FB's list, CE-2026-11-29-12).
 #
-# The stub cosign answers from a "signature database" (kind ref identity issuer per line) and REFUSES any
+# The stub cosign answers from a "signature database" (kind ref identity issuer [source-repo] per line; the
+# source repo is the certificate's GitHub Workflow Repository, "-" or absent when unknown) and REFUSES any
 # call that isn't pinned exactly: no --certificate-identity-regexp, an identity and an issuer always given,
 # and --type cyclonedx on every attestation check. So "the right flags" is asserted on every call, and a
 # pass means a db line matched exactly.
@@ -34,12 +35,13 @@ cat > "$tmp/bin/cosign" <<'STUB'
 echo "cosign $*" >> "$COSIGN_LOG"
 kind="$1"; shift
 case "$kind" in verify) k=sig ;; verify-attestation) k=att ;; version) echo "GitVersion: stub"; exit 0 ;; *) echo "stub: unexpected $kind" >&2; exit 9 ;; esac
-id="" iss="" typ="" ref="" legacy="" nooci11=""
+id="" iss="" typ="" ref="" legacy="" nooci11="" src=""
 while [ $# -gt 0 ]; do
   case "$1" in
     *regexp*) echo "stub: a regexp flag ($1) is never allowed" >&2; exit 8 ;;
     --certificate-identity) id="$2"; shift ;;
     --certificate-oidc-issuer) iss="$2"; shift ;;
+    --certificate-github-workflow-repository) [ -n "$2" ] || { echo "stub: an empty repository" >&2; exit 8; }; src="$2"; shift ;;
     --type) typ="$2"; shift ;;
     --new-bundle-format=false) legacy=1 ;;
     --experimental-oci11=false) nooci11=1 ;;
@@ -52,7 +54,11 @@ done
 # SBE's signatures are cosign v2's legacy tag layout: the gate must ask for it explicitly, never by default.
 [ -n "$legacy" ] && [ -n "$nooci11" ] || { echo "stub: the legacy layout must be set explicitly (--new-bundle-format=false --experimental-oci11=false)" >&2; exit 8; }
 [ "$k" = sig ] || [ "$typ" = cyclonedx ] || { echo "stub: attestation without --type cyclonedx" >&2; exit 8; }
-if grep -qxF "$k $ref $id $iss" "$SIGDB"; then exit 0; fi
+# cosign compares the repository only when asked (pkg/cosign/verify.go validateCertExtensions @ v3.1.4).
+while read -r a b c d e; do
+  [ "$a $b $c $d" = "$k $ref $id $iss" ] || continue
+  [ -z "$src" ] || [ "$src" = "${e:--}" ] && exit 0
+done < "$SIGDB"
 echo "Error: no matching signatures" >&2; exit 1
 STUB
 chmod +x "$tmp/bin/cosign"
@@ -65,6 +71,9 @@ D3=sha256:$(printf '3%.0s' $(seq 64))
 ISS=https://token.actions.githubusercontent.com
 ID_REL=https://github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml@refs/tags/v0.13.2
 ID_PRO=https://github.com/sbe-devops/container-workflows/.github/workflows/docker-promote.yml@refs/tags/v0.13.2
+# The certificates' source repositories: the CALLERS of the shared workflow, which the identity doesn't name.
+SRC1=sbe-devops/csi-golang
+SRC2=sbe-devops/mcp-gateway
 
 # fixture <dir>: a caller repo with a signer map and two rendered manifests (the control).
 fixture() {
@@ -91,8 +100,8 @@ spec:
 EOF
   printf '%s\n' '{"kind":"ConfigMap","data":{"note":"no images here"}}' > "$1/rendered/app/cm.json"
   # The control's db: R1 signed+attested by release; R2 by PROMOTE only (the second listed identity).
-  printf '%s\n' "sig $R1@$D1 $ID_REL $ISS" "att $R1@$D1 $ID_REL $ISS" \
-                "sig $R2@$D2 $ID_PRO $ISS" "att $R2@$D2 $ID_PRO $ISS" > "$tmp/sigdb"
+  printf '%s\n' "sig $R1@$D1 $ID_REL $ISS $SRC1" "att $R1@$D1 $ID_REL $ISS $SRC1" \
+                "sig $R2@$D2 $ID_PRO $ISS $SRC2" "att $R2@$D2 $ID_PRO $ISS $SRC2" > "$tmp/sigdb"
 }
 
 # run_gate <repo dir> [banned]: the find step, then (if it passed) the verify step. rc → $?; output → $tmp/out
@@ -133,6 +142,52 @@ printf '%s\n' "sig $R1@$D1 $ID_REL https://accounts.example.com" "att $R1@$D1 $I
 if run_gate "$tmp/repo" && grep -qx 'verified=true' "$tmp/gh_out"; then
   ok "the issuer passed is the map's (a non-GitHub issuer verifies on its own)"
 else bad "the map's issuer" "$(cat "$tmp/out")"; fi
+
+echo "── the source repository (--certificate-github-workflow-repository) ──────────────"
+# set_src <image repo> <json value>: put "repository" on that signer-map entry.
+set_src() { python3 -I -c 'import json,sys;p=sys.argv[1];m=json.load(open(p));m[sys.argv[2]]["repository"]=json.loads(sys.argv[3]);json.dump(m,open(p,"w"))' "$tmp/repo/.sbe/signers.json" "$1" "$2"; }
+WARN_TAIL='has no "repository" in the signer map, so its source repository is NOT checked: any repository calling the mapped workflow at that ref could have signed it'
+
+# Unset: verifies exactly as before, and warns once per image, naming it.
+fixture "$tmp/repo"
+if run_gate "$tmp/repo" && grep -qx 'verified=true' "$tmp/gh_out" \
+   && grep -qF "::warning title=verify-signatures::rendered/app/deploy.yaml:8: $R1 $WARN_TAIL" "$tmp/out" \
+   && grep -qF "::warning title=verify-signatures::rendered/app/deploy.yaml:11: $R2 $WARN_TAIL" "$tmp/out" \
+   && [ "$(grep -c '^::warning' "$tmp/out")" -eq 2 ] && ! grep -q -- '--certificate-github-workflow-repository' "$tmp/cosign.log"; then
+  ok "unset: verifies as before (no repository flag sent) and warns once per image, naming it"
+else bad "unset repository warns" "$(cat "$tmp/out")"; fi
+
+# Set and right: passes, sends the flag on BOTH the signature and the attestation check, and doesn't warn for it.
+fixture "$tmp/repo"; set_src "$R2" "\"$SRC2\""
+if run_gate "$tmp/repo" && grep -qx 'verified=true' "$tmp/gh_out" \
+   && grep -qxF "cosign verify --new-bundle-format=false --experimental-oci11=false --certificate-identity $ID_PRO --certificate-oidc-issuer $ISS --certificate-github-workflow-repository $SRC2 $R2@$D2" "$tmp/cosign.log" \
+   && grep -qxF "cosign verify-attestation --type cyclonedx --new-bundle-format=false --experimental-oci11=false --certificate-identity $ID_PRO --certificate-oidc-issuer $ISS --certificate-github-workflow-repository $SRC2 $R2@$D2" "$tmp/cosign.log" \
+   && grep -qF "verified $R2@$D2 (signed and attested by $ID_PRO, built from $SRC2)" "$tmp/out" \
+   && ! grep -qF "$R2 $WARN_TAIL" "$tmp/out" && grep -qF "$R1 $WARN_TAIL" "$tmp/out"; then
+  ok "right repository: verifies; the flag is on the signature AND the attestation check; only the unset image warns"
+else bad "right repository" "$(cat "$tmp/out"; cat "$tmp/cosign.log")"; fi
+
+# THE FINDING (fitbooks-io/mcp#20): the same shared-workflow identity, but built in ANOTHER repository.
+fixture "$tmp/repo"; set_src "$R2" "\"$SRC2\""
+printf '%s\n' "sig $R1@$D1 $ID_REL $ISS $SRC1" "att $R1@$D1 $ID_REL $ISS $SRC1" \
+              "sig $R2@$D2 $ID_PRO $ISS sbe-devops/other" "att $R2@$D2 $ID_PRO $ISS sbe-devops/other" > "$tmp/sigdb"
+expect_fail "wrong repository: the right identity, built from another repository" "signature by $ID_PRO: Error: no matching signatures"
+# ...and the attestation's own certificate is held to it too.
+fixture "$tmp/repo"; set_src "$R2" "\"$SRC2\""
+printf '%s\n' "sig $R1@$D1 $ID_REL $ISS $SRC1" "att $R1@$D1 $ID_REL $ISS $SRC1" \
+              "sig $R2@$D2 $ID_PRO $ISS $SRC2" "att $R2@$D2 $ID_PRO $ISS sbe-devops/other" > "$tmp/sigdb"
+expect_fail "wrong repository on the attestation only" "cyclonedx attestation by $ID_PRO"
+
+fixture "$tmp/repo"; set_src "$R2" '"https://github.com/sbe-devops/mcp-gateway"'
+expect_fail "a repository given as a URL" "repository must be <owner>/<repo>"
+fixture "$tmp/repo"; set_src "$R2" '"mcp-gateway"'
+expect_fail "a repository with no owner" "repository must be <owner>/<repo>"
+fixture "$tmp/repo"; set_src "$R2" '""'
+expect_fail "an empty repository (never read as unset)" "repository must be <owner>/<repo>"
+fixture "$tmp/repo"; set_src "$R2" '["sbe-devops/mcp-gateway"]'
+expect_fail "a repository that isn't a string" "repository must be <owner>/<repo>"
+fixture "$tmp/repo"; python3 -I -c 'import json,sys;p=sys.argv[1];m=json.load(open(p));m[sys.argv[2]]["issuer"]="https://accounts.example.com";json.dump(m,open(p,"w"))' "$tmp/repo/.sbe/signers.json" "$R1"; set_src "$R1" "\"$SRC1\""
+expect_fail "a repository under a non-GitHub issuer" "repository is a GitHub Actions certificate field"
 
 echo "── each failure mode ────────────────────────────────────────────────────────────"
 fixture "$tmp/repo"; python3 -I -c 'import json,sys;p=sys.argv[1];m=json.load(open(p));m.pop(sys.argv[2]);json.dump(m,open(p,"w"))' "$tmp/repo/.sbe/signers.json" "$R2"
@@ -194,6 +249,12 @@ fixture "$tmp/repo"; printf '{"%s": {"issuer": "%s", "identities": []}}' "$R1" "
 expect_fail "a signer-map entry with no identities" "identities must be a non-empty list"
 fixture "$tmp/repo"; printf '{"%s": {"issuer": "%s", "identity_regexp": ".*"}}' "$R1" "$ISS" > "$tmp/repo/.sbe/signers.json"
 expect_fail "a signer-map entry with a regexp field" "must be exactly {issuer, identities}"
+# An EXTRA key next to valid ones is refused too, never ignored: a regexp or a misspelt "repositroy" would
+# otherwise read as a binding that isn't there.
+fixture "$tmp/repo"; printf '{"%s": {"issuer": "%s", "identities": ["%s"], "identity_regexp": ".*"}}' "$R1" "$ISS" "$ID_REL" > "$tmp/repo/.sbe/signers.json"
+expect_fail "a signer-map entry with an extra regexp field beside its identities" "must be exactly {issuer, identities} plus an optional repository"
+fixture "$tmp/repo"; printf '{"%s": {"issuer": "%s", "identities": ["%s"], "repositroy": "%s"}}' "$R1" "$ISS" "$ID_REL" "$SRC1" > "$tmp/repo/.sbe/signers.json"
+expect_fail "a misspelt repository key" "must be exactly {issuer, identities} plus an optional repository"
 
 fixture "$tmp/repo"; python3 -I -c 'import json,sys;p=sys.argv[1];m=json.load(open(p));m[sys.argv[2]]["identities"]=["github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml@v0.13.2"];json.dump(m,open(p,"w"))' "$tmp/repo/.sbe/signers.json" "$R1"
 expect_fail "a GitHub identity with no https:// and no refs/tags/ (TOOLING)" "is not https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@refs/(tags|heads)/<ref>"

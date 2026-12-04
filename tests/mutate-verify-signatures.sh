@@ -6,7 +6,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wf="$here/../.github/workflows/verify-signatures.yml"
-EXPECTED=16
+EXPECTED=21
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vsigmut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -37,12 +37,17 @@ mutate "F2  an unmapped image is dropped silently" 's/err\(f"\{where\}: \{repo\}
 mutate "F3  zero images passes the find step"    's/if not found and not errors:/if False:/'
 mutate "F4  a tag-only image: is not refused"    's/if not r or not r\.group\("digest"\):/if False:/'
 mutate "F5  a path matching nothing is ignored"  's/if not hit:/if False:/'
-mutate "F6  the signer-map shape is not checked" 's/if not isinstance\(s, dict\) or set\(s\) != \{"issuer", "identities"\}:/if not isinstance(s, dict):/'
+mutate "F6  the signer-map shape is not checked" 's/if not isinstance\(s, dict\) or set\(s\) not in \(\{"issuer", "identities"\}, \{"issuer", "identities", "repository"\}\):/if not isinstance(s, dict) or not {"issuer", "identities"} <= set(s):/'
 mutate "V6  the layout is left to cosign's default" 's/          LAYOUT = \["--new-bundle-format=false", "--experimental-oci11=false"\]/          LAYOUT = []/'
 mutate "F7  a GitHub identity's shape is not checked" 's/elif s\.get\("issuer"\) == GITHUB_ISSUER:/elif False:/'
 mutate "F8  the image key is line-anchored again"  's/IMAGE_KEY = re\.compile\(r"""\(\?<!\[\\w\.-\]\)/IMAGE_KEY = re.compile(r"""^\\s*(?:-\\s+)?(?<![\\w.-])/'
 mutate "F9  an empty image value is accepted"    's/                  if not val:\n                      err\(f"\{f\}:\{n\}: an image key with an empty value"\); continue\n/                  if not val:\n                      continue\n/'
 mutate "C1  any cosign binary is accepted"       's/\[ "\$got" = "\$want" \] \|\|/true ||/'
+mutate "R1  the repository is never passed to cosign" 's/                  pin = \["--certificate-identity", ident, "--certificate-oidc-issuer", i\["issuer"\]\] \+ src\n/                  pin = ["--certificate-identity", ident, "--certificate-oidc-issuer", i["issuer"]]\n/'
+mutate "R2  the attestation is not held to the repository" 's/run\(\["verify-attestation", "--type", "cyclonedx"\] \+ LAYOUT \+ pin \+ \[ref\]\)/run(["verify-attestation", "--type", "cyclonedx"] + LAYOUT + pin[:4] + [ref])/'
+mutate "R3  an unset repository passes silently" 's/                  print\(f"::warning title=verify-signatures::\{where\}: \{repo\} has no/                  pass  # print(f"::warning title=verify-signatures::{where}: {repo} has no/'
+mutate "R4  the repository shape is not checked" 's/if not isinstance\(r_, str\) or not GH_REPOSITORY\.fullmatch\(r_\):/if not isinstance(r_, str):/'
+mutate "R5  a repository under any issuer"         's/                  elif s\.get\("issuer"\) != GITHUB_ISSUER:/                  elif False:/'
 
 ran=$((killed + survived + defects))
 printf '\nran %s, killed %s, survived %s, harness defects %s\n' "$ran" "$killed" "$survived" "$defects"
