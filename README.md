@@ -95,7 +95,8 @@ Reads the caller's **rendered manifests** and a committed **signer map**, then f
 - **pinned by digest** (an `image:` by tag, or a bare name, fails);
 - **mapped** (its repository is a key in the signer map);
 - **not banned** (`banned_digests`);
-- **signed AND CycloneDX-attested** by one of the map's **exact** identities, from the map's issuer (`cosign verify` and `cosign verify-attestation --type cyclonedx`, `--certificate-identity`, never `-regexp`).
+- **signed AND CycloneDX-attested** by one of the map's **exact** identities, from the map's issuer (`cosign verify` and `cosign verify-attestation --type cyclonedx`, `--certificate-identity`, never `-regexp`);
+- **built from the map's source repository**, when the entry names one (`--certificate-github-workflow-repository`, on both checks). An entry without one verifies as before, with a warning.
 
 **Zero images found fails.** Every failure is reported before the job fails. cosign v3.1.4 is pinned by version and by sha256.
 
@@ -254,6 +255,20 @@ jobs:
 ```
 
 **The signer map** (`signer_map`): image repository (no tag, no digest) → issuer and exact identities. Any listed identity may have signed. List each signing workflow at each release tag you accept. Under GitHub's issuer an identity must have the exact form `https://github.com/<owner>/<repo>/.github/workflows/<file>.yml@refs/tags/<tag>` (or `@refs/heads/<branch>`): anything else fails before any credential.
+
+**The source repository** (`"repository": "<owner>/<repo>"`, optional, GitHub's issuer only). **Set it.** SBE's images are signed by a shared reusable workflow, so the identity is `…/container-workflows/.github/workflows/docker-release.yml@refs/tags/<tag>` **for every repository that calls that tag**. The identity alone can't tell `sbe-devops/mcp-gateway`'s build from any other caller's (fitbooks-io/mcp#20). `repository` is the certificate's GitHub Workflow Repository field: the `repository` claim of the token that signed, which in a reusable workflow is the **caller**. It is compared **exactly**, so spell the owner and the name as GitHub does (case included). It holds the signature's certificate and the attestation's alike.
+
+```json
+{
+  "<account>.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway": {
+    "issuer": "https://token.actions.githubusercontent.com",
+    "identities": ["https://github.com/sbe-devops/container-workflows/.github/workflows/docker-release.yml@refs/tags/v0.13.2"],
+    "repository": "sbe-devops/mcp-gateway"
+  }
+}
+```
+
+Each entry is exactly `{issuer, identities}` or `{issuer, identities, repository}`. Any other key fails before any credential (a misspelt `repositroy` would otherwise read as a binding that isn't there).
 
 **Signature layout:** SBE's images are signed by cosign **v2.5.2**, which stores signatures and attestations as the legacy `sha256-<digest>.sig` / `.att` tags. The gate verifies with cosign v3.1.4 and passes **`--new-bundle-format=false --experimental-oci11=false`** explicitly, rather than relying on v3's fallback from its bundle default. When SBE's signer moves to Sigstore bundles, these flags change in the same release.
 

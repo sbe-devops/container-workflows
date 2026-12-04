@@ -22,9 +22,14 @@ on:
       signer_map:
         description: >-
           Path, in the caller's repository, of a committed JSON file: {"<registry>/<repository>":
-          {"issuer": "<OIDC issuer URL>", "identities": ["<exact certificate identity>", ...]}}. Keys
-          are image repositories without a tag or digest. Identities are matched EXACTLY
-          (cosign --certificate-identity, never -regexp); any listed identity may have signed.
+          {"issuer": "<OIDC issuer URL>", "identities": ["<exact certificate identity>", ...],
+          "repository": "<owner>/<repo>"}}. Keys are image repositories without a tag or digest.
+          Identities are matched EXACTLY (cosign --certificate-identity, never -regexp); any listed
+          identity may have signed. "repository" (optional, GitHub issuer only) is the SOURCE repository
+          the image must have been built from (cosign --certificate-github-workflow-repository, exact).
+          Set it: the identity of a shared reusable workflow is the same for every repository that
+          calls it, so without "repository" any caller of that workflow tag could have signed. Unset
+          verifies as before, with a warning.
         required: true
         type: string
       paths:
@@ -95,6 +100,7 @@ jobs:
           DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
           GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
           GH_IDENTITY = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/(?:tags|heads)/[A-Za-z0-9_./-]+")
+          GH_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
           REPO = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+")
           REF = re.compile(r"(?P<repo>" + REPO.pattern + r")(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?")
 
@@ -111,8 +117,17 @@ jobs:
           for repo, s in signers.items():
               if not REPO.fullmatch(repo):
                   err(f"signer_map: '{repo}' is not <registry>/<repository> (no tag, no digest, no pattern)")
-              if not isinstance(s, dict) or set(s) != {"issuer", "identities"}:
-                  err(f"signer_map: '{repo}' must be exactly {{issuer, identities}}"); continue
+              if not isinstance(s, dict) or set(s) not in ({"issuer", "identities"}, {"issuer", "identities", "repository"}):
+                  err(f"signer_map: '{repo}' must be exactly {{issuer, identities}} plus an optional repository"); continue
+              # The source repository: what the certificate's GitHub Workflow Repository extension
+              # (1.3.6.1.4.1.57264.1.5, the token's `repository` claim: the CALLER of a reusable workflow) must
+              # equal, exactly. A GitHub-only extension, so any other issuer is refused rather than never matched.
+              if "repository" in s:
+                  r_ = s["repository"]
+                  if not isinstance(r_, str) or not GH_REPOSITORY.fullmatch(r_):
+                      err(f"signer_map: '{repo}' repository must be <owner>/<repo>, exactly as GitHub spells it")
+                  elif s.get("issuer") != GITHUB_ISSUER:
+                      err(f"signer_map: '{repo}' repository is a GitHub Actions certificate field; the issuer must be {GITHUB_ISSUER}")
               if not isinstance(s["issuer"], str) or not re.fullmatch(r"https://[^\s*]+", s["issuer"]):
                   err(f"signer_map: '{repo}' issuer must be an https URL")
               ids = s["identities"]
@@ -182,8 +197,12 @@ jobs:
               if d in banned:
                   err(f"{where}: {repo}@{d} is BANNED")
                   continue
+              source = signers[repo].get("repository", "")
+              if not source:
+                  # Unset verifies as before, loudly: the identity alone doesn't say WHICH repository built it.
+                  print(f"::warning title=verify-signatures::{where}: {repo} has no \"repository\" in the signer map, so its source repository is NOT checked: any repository calling the mapped workflow at that ref could have signed it")
               images.append({"repo": repo, "digest": d, "issuer": signers[repo]["issuer"],
-                             "identities": signers[repo]["identities"], "where": where})
+                             "identities": signers[repo]["identities"], "repository": source, "where": where})
           if errors:
               sys.exit(1)
           json.dump(images, open(sys.argv[1], "w"))
@@ -251,14 +270,16 @@ jobs:
           for i in images:
               ref = i["repo"] + "@" + i["digest"]
               why = []
+              # The source repository binds BOTH checks: the signature's and the attestation's certificates.
+              src = ["--certificate-github-workflow-repository", i["repository"]] if i["repository"] else []
               for ident in i["identities"]:
-                  pin = ["--certificate-identity", ident, "--certificate-oidc-issuer", i["issuer"]]
+                  pin = ["--certificate-identity", ident, "--certificate-oidc-issuer", i["issuer"]] + src
                   ok_sig, e1 = run(["verify"] + LAYOUT + pin + [ref])
                   if not ok_sig:
                       why.append(f"signature by {ident}: {e1}"); continue
                   ok_att, e2 = run(["verify-attestation", "--type", "cyclonedx"] + LAYOUT + pin + [ref])
                   if ok_att:
-                      print(f"verified {ref} (signed and attested by {ident})"); break
+                      print(f"verified {ref} (signed and attested by {ident}" + (f", built from {i['repository']})" if i["repository"] else ")")); break
                   why.append(f"cyclonedx attestation by {ident}: {e2}")
               else:
                   bad += 1

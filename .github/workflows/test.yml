@@ -359,7 +359,7 @@ jobs:
           got="$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)"
           [ "$got" = "$want" ] || { echo "::error::cosign hashes to $got, not v3.1.4's $want"; exit 1; }
 
-      - name: Both digests verify; wrong identity, wrong issuer and unsigned fail
+      - name: Both digests verify; wrong identity, issuer, source repository and unsigned fail
         env:
           INDEX: ${{ steps.push.outputs.signed }}
           CHILD: ${{ steps.pushed_manifest.outputs.manifest }}
