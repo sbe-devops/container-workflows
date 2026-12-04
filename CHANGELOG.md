@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ## [Unreleased]
 
+### Added
+
+- **Tests: the `repository` binding is not a prefix match** (PROOF 🟡 on #36). test.yml `sign-arm64` **measures** it on a real Fulcio certificate, both ways, on the signature and the attestation: a pin that is a prefix of the certificate's repository fails, and a pin that extends it (`<repo>-evil`) fails. `tests/verify-signatures.sh` adds the attack itself (built in `<repo>-evil`, pinned to `<repo>`: refused). Tests only; no workflow change.
+
 ### Changed
 
 - **`docker-release.yml`: the "pushed manifest is NOT the tested one" error now names the third cause,** "the build context/workspace changed between builds" (FB CE-2026-12-01-02 (2)). FB's api build context grew from 3.47 MB to 1.86 GB between the two builds, because scan@v0.4.1 (v0.13.2) cached Trivy in the workspace. The old text named only "base moved or a cache miss". scan@v0.5.3 (v0.13.3+) caches in `runner.temp`. Text only; no behavior change.
