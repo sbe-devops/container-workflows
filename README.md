@@ -18,6 +18,7 @@ The primary release workflow. Builds a `linux/arm64` image, optionally runs supp
 | SBOM generation | `sbom: true` | Generates a CycloneDX SBOM via `security-actions/sbom` |
 | Cosign keyless signing | `sign: true` | Signs the pushed image digest with Cosign OIDC via `security-actions/sign` |
 | SBOM attestation | `sbom: true` (also requires `push: true`) | Attaches the SBOM as a Cosign attestation via `security-actions/attest` |
+| Base image verification | `base_verify: true` | Before the build, cosign-verifies every base the Dockerfile pulls as an SBE CSI image (see [Verify the CSI bases](#verify-the-csi-bases-before-building)); fails closed |
 
 Per ADR-0003 and ADR-0011, these controls are currently opt-in. They will be enforced as required (`trivy_scan: true`, `sbom: true`, `sign: true`) on all CSI prod releases in Phase 2 of the SOC2 supply-chain controls implementation.
 
@@ -156,6 +157,27 @@ jobs:
 ```
 
 The `sbe-csi-reader` role ARN is stored as a GitHub Actions variable `SBE_CSI_READER_ROLE_ARN` in each consumer org. The role is managed in `sbe-devops/infra` and trusts each registered consumer org via OIDC sub claim.
+
+### Verify the CSI bases before building
+
+`base_verify: true` checks every base image before anything is built from it, so an unverified base never runs a `RUN` step. It covers each `FROM`, and each `COPY --from=` / `RUN --mount=…,from=` that names an image rather than an earlier stage. ARGs are resolved the way BuildKit resolves them for `FROM`: global ARGs only, with `build_args` overriding their defaults. Each base must be:
+
+- **pinned by digest** (`…@sha256:<64 hex>`; a tag beside the digest is ignored, as it is by the pull);
+- **an SBE CSI image:** the registry path's segment right before the image name is `csi-amazonlinux`, `csi-golang` or `csi-python`. A pull-through-cache prefix in front of it is fine (`…/<prefix>/csi-golang/golang1-26`);
+- **signed keylessly by SBE's `docker-release.yml` at a release tag** (identity `^https://github\.com/sbe-devops/container-workflows/\.github/workflows/docker-release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$`, issuer `https://token.actions.githubusercontent.com`);
+- **built from the CSI repository its path names**, compared exactly by cosign (`--certificate-github-workflow-repository`): `…/csi-golang/…` must come from `sbe-devops/csi-golang`. Every CSI image is signed by the same `docker-release` identity, so the identity alone doesn't say which repository built it.
+
+It fails closed. The job fails on an unpinned or unsigned base, on a base outside those three repositories, on an ARG with no value, on a `# syntax=` line or a `BUILDKIT_SYNTAX` build arg (each would pull a frontend image that no one verifies), and on a Dockerfile with no `FROM`. The walker reads only shapes it reads exactly as BuildKit does, and fails on any other: a heredoc must be its own word (`<<EOF`, `<<-EOF`, `<<"EOF"`) on a `RUN`, `COPY` or `ADD` line with no other quoting; a `--mount` or `--from` value must be unquoted (keys and flag names are matched case-insensitively, as BuildKit does). Stages and `scratch` are skipped.
+
+**That reading of the Dockerfile is the early check, not the boundary.** After every build (the test build, and each push build, which pulls again), a step reads BuildKit's own record of what it pulled: the `materials` in the build's provenance, which buildx puts in its metadata whatever the attestation setting, so nothing pushed or attested changes. Every image there must be a digest that cosign verified before the build. An image the walker missed (a Dockerfile shape nobody has written a test for) fails the job there, before anything is signed, tagged or released. Missing or unrecognized provenance fails too. Non-image materials (a git context, an `ADD <url>`) are listed in the log and not checked.
+
+cosign reads the signatures through the build's registry logins, so the role that pulls the bases (`base_image_role_arn`) must also be able to read the `sha256-<digest>.sig` tags next to them.
+
+```yaml
+    with:
+      base_image_role_arn: ${{ vars.SBE_CSI_READER_ROLE_ARN }}
+      base_verify: true
+```
 
 ### Build with a private library checked out from source
 
@@ -376,6 +398,7 @@ jobs:
 | `extra_repo_app_private_key` | secret | no | — | GitHub App private key for the App identified by `extra_repo_app_client_id`. Must be passed via the `secrets:` block. The token is minted inside the build job (same job that uses it) — this avoids the `Skip output 'X' since it may contain secret` masking strip that breaks cross-job token passing. |
 | `verify_command` | string | no | `""` | Shell command run in the caller's workspace after the image is built, loaded and structure-tested, and **before** the scan and any push. `IMAGE` holds the loaded image's local ref. Non-zero fails the run, so nothing is pushed. Runs on PR builds too. **Runs in a separate `verify` job that never holds a credential** (no `id-token`, no AWS step, no registry login, no persisted token); the image arrives as a checksummed `docker save` file. With it set, the push runs in a third job that rebuilds and must match the tested manifest. For checks that must run the image and that a structure test can't express (e.g. an MCP engine's `tools/list`). |
 | `verify_artifact` | string | no | `""` | A file `verify_command` writes, uploaded as artifact `verify-<image_tag>` (30 days). Missing or empty after a successful `verify_command` fails the job. |
+| `base_verify` | boolean | no | `false` | Before the build, cosign-verify every base image as an SBE CSI image: pinned by digest, signed by SBE's `docker-release.yml` at a release tag, built from the CSI repository its path names. Fails closed. See [Verify the CSI bases](#verify-the-csi-bases-before-building). |
 
 ### `image-mirror.yml`
 

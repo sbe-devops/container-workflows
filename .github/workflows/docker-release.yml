@@ -136,6 +136,22 @@ on:
         required: false
         type: string
         default: ""
+      base_verify:
+        description: >
+          Opt-in. Before the build, cosign-verify every base image the Dockerfile pulls (each FROM, and
+          each COPY --from / RUN --mount from= that names an image rather than a stage) as an SBE CSI
+          image: pinned by digest, signed keylessly by SBE's docker-release.yml at a release tag
+          (GitHub's OIDC issuer), and built from the CSI repository its registry path names
+          (.../csi-golang/<image> must come from sbe-devops/csi-golang, exactly; likewise csi-amazonlinux
+          and csi-python; nothing else is accepted). Fails closed: an unpinned or unsigned base, a base
+          outside those repositories, an ARG with no value, or a `# syntax=` frontend fails the job before
+          anything is built. Stages and `scratch` are skipped. The base registry's login
+          (base_image_role_arn) must be able to read the signatures, which sit next to each image.
+          THE BOUNDARY is after each build: every image in BuildKit's own provenance of that build must
+          be a digest verified here, or the job fails before anything is signed, tagged or released.
+        required: false
+        type: boolean
+        default: false
     secrets:
       extra_repo_app_private_key:
         description: GitHub App private key for the App identified by extra_repo_app_client_id. Used to mint an installation token in-job for the extra_repo checkout. Not required for public extra_repo.
@@ -182,6 +198,7 @@ jobs:
       tested_manifest: ${{ steps.tested.outputs.manifest }}
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
+      base_verified: ${{ steps.base_verify.outputs.verified }}
     steps:
       # 🔴 CALLER INPUTS ARE DATA. Every value reaches a script through env: and is quoted,
       # never pasted into run: with an expression (tests/no-expr-in-run.py fails the build if
@@ -300,6 +317,271 @@ jobs:
           echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
           echo "SOURCE_DATE_EPOCH: ${epoch} ($(git -C "$CONTEXT" log -1 --format=%H))"
 
+      # ── base_verify: the bases are verified BEFORE anything is built from them ──────────────────────
+      # After both registry logins (cosign reads the signatures with Docker's credentials) and before the
+      # first build, so an unverified base never runs a RUN step. Only here: the push job rebuilds the same
+      # commit with the same build_args, so its bases are these same immutable digests, and its manifest
+      # must equal the tested one anyway. CE-2026-12-11-01 (FB FINDING-548).
+      - name: Install cosign (base_verify)
+        if: inputs.base_verify
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      # The installer verifies what it downloads; this pins the bytes we then run, by our own checksum
+      # (sigstore/cosign v3.1.4 cosign_checksums.txt; verify-signatures.yml pins the same two).
+      - name: cosign is v3.1.4, by checksum (base_verify)
+        if: inputs.base_verify
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) want=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+            x86_64)        want=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
+            *) echo "::error::no pinned cosign checksum for $(uname -m)"; exit 1 ;;
+          esac
+          got="$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::cosign hashes to $got, not v3.1.4's $want"; exit 1; }
+          cosign version 2>&1 | grep -E '^GitVersion:' || true
+
+      # The policy is CONSTANT, here in env, never an input: a caller chooses only whether to verify.
+      #  - The identity is SBE's docker-release.yml at a release tag (vX.Y.Z), anchored at both ends, dots
+      #    escaped. A branch ref, another workflow, another org, or a tag with a suffix doesn't match.
+      #  - The repository is the certificate's GitHub Workflow Repository extension (1.3.6.1.4.1.57264.1.5:
+      #    the CALLER of the reusable workflow), compared EXACTLY by cosign. Every CSI image is signed by the
+      #    same docker-release identity, so the identity alone says nothing about which repository built it.
+      #    The expected repository is derived per image from its registry path: the path segment right
+      #    before the image name (…/csi-golang/golang1-26 → sbe-devops/csi-golang). That holds through a
+      #    pull-through-cache prefix (…/<prefix>/csi-golang/golang1-26). Namespaces not in the map fail.
+      - name: Verify the base images (base_verify)
+        id: base_verify
+        if: inputs.base_verify
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+          IDENTITY_REGEXP: ^https://github\.com/sbe-devops/container-workflows/\.github/workflows/docker-release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+          ISSUER: https://token.actions.githubusercontent.com
+          REPOSITORIES: '{"csi-amazonlinux": "sbe-devops/csi-amazonlinux", "csi-golang": "sbe-devops/csi-golang", "csi-python": "sbe-devops/csi-python"}'
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, shlex, subprocess, sys
+          errors = []
+          def err(m):
+              errors.append(m); print(f"::error title=base_verify::{m}")
+          def done():
+              if errors:
+                  print(f"::error title=base_verify::{len(errors)} problem(s): nothing was built"); sys.exit(1)
+          ident, issuer = os.environ["IDENTITY_REGEXP"], os.environ["ISSUER"]
+          repos = json.loads(os.environ["REPOSITORIES"])
+          if not ident or not issuer or not isinstance(repos, dict) or not repos:
+              err("the verification policy is empty"); done()
+          path = os.environ["DOCKERFILE"]
+          try:
+              lines = open(path, encoding="utf-8").read().split("\n")
+          except OSError as e:
+              err(f"cannot read the Dockerfile '{path}': {e.strerror}"); done()
+
+          # build_args, as build-push-action passes them: one KEY=VALUE per line.
+          bargs = {}
+          for l in os.environ.get("BUILD_ARGS", "").split("\n"):
+              if not l.strip():
+                  continue
+              k, eq, v = l.strip().partition("=")
+              if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                  err(f"build_args line is not KEY=VALUE: '{l.strip()[:80]}'"); continue
+              bargs[k] = v
+          # BUILDKIT_SYNTAX swaps BuildKit's built-in Dockerfile frontend for an image, like `# syntax=`.
+          if "BUILDKIT_SYNTAX" in bargs:
+              err("build_args sets BUILDKIT_SYNTAX: that pulls a frontend image no one verifies")
+
+          # Parser directives: only at the very top, before any blank line, comment or instruction.
+          escape, n = "\\", 0
+          while n < len(lines):
+              m = re.fullmatch(r"\s*#\s*([A-Za-z]+)\s*=\s*(.*?)\s*", lines[n])
+              if not m:
+                  break
+              key = m.group(1).lower()
+              if key == "syntax":
+                  err(f"{path}:{n + 1}: `# syntax={m.group(2)}` pulls a frontend image no one verifies; remove it (BuildKit's built-in frontend is used)")
+              elif key == "escape":
+                  if m.group(2) not in ("\\", "`"):
+                      err(f"{path}:{n + 1}: unknown escape '{m.group(2)}'")
+                  escape = m.group(2)
+              n += 1
+
+          # Logical instructions: continuations joined, comment lines inside them dropped, heredoc bodies skipped.
+          # Only the shapes this walker reads EXACTLY as BuildKit does are accepted; anything else fails the job,
+          # never a guess (PROOF on #39: a guessed heredoc hid a FROM; a guessed --mount key hid an image).
+          INSTRUCTIONS = {"ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "HEALTHCHECK", "LABEL",
+                          "MAINTAINER", "ONBUILD", "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR"}
+          QUOTING = re.compile(r"[\"'`\\]")
+          HEREDOC_WORD = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+          def heredocs(word, rest, where):
+              """BuildKit takes a heredoc only on RUN, COPY or ADD, and only from a whole word that STARTS with <<.
+              Accepted: such words (<<EOF, <<-EOF, <<"EOF", <<'EOF') on a line with no other quoting, where a
+              whitespace split IS BuildKit's word split. Any other << stops the job: its body lines are unknown."""
+              found, other = [], []
+              for tok in rest.split():
+                  m = HEREDOC_WORD.fullmatch(tok)
+                  if m and word in ("RUN", "COPY", "ADD"):
+                      found.append((m.group(1), m.group(3)))
+                  else:
+                      other.append(tok)
+              left = " ".join(other)
+              if "<<" in left or (found and QUOTING.search(left)):
+                  err(f"{where}: a `<<` that base_verify can't place (inside quotes, mid-word, beside other quoting, or not on RUN/COPY/ADD); write a heredoc as its own word (<<EOF, <<\"EOF\") on a line with no other quoting")
+                  done()
+              return found
+          instrs = []
+          while n < len(lines):
+              start, buf = n + 1, ""
+              while n < len(lines):
+                  raw = lines[n]; n += 1
+                  if buf and (not raw.strip() or re.match(r"\s*#", raw)):
+                      continue
+                  s = raw.rstrip()
+                  if s.endswith(escape):
+                      buf += s[:-1] + " "; continue
+                  buf += raw; break
+              text = buf.strip()
+              if not text or text.startswith("#"):
+                  continue
+              # The instruction word ends at ANY whitespace, as in BuildKit (PROOF on 61afe44: `FROM<TAB>img` was
+              # one unknown word, so the line was skipped). A word that isn't an instruction fails: BuildKit
+              # refuses it too, so refusing costs nothing, and no misread line can ever be skipped silently.
+              word, rest = re.match(r"(\S+)\s*(.*)", text, re.S).groups()
+              word = word.upper()
+              if word not in INSTRUCTIONS:
+                  err(f"{path}:{start}: '{word[:40]}' is not a Dockerfile instruction base_verify knows"); continue
+              if "<<" in rest:
+                  for strip_tabs, delim in heredocs(word, rest, f"{path}:{start}"):
+                      while True:
+                          if n >= len(lines):
+                              err(f"{path}:{start}: heredoc <<{delim} never ends"); done()
+                          body = lines[n]; n += 1
+                          if (body.lstrip("\t") if strip_tabs else body) == delim:
+                              break
+              instrs.append((start, word, rest.strip()))
+
+          VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}$]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+          def expand(s, where, scope):
+              def sub(m):
+                  name = m.group(1) or m.group(3)
+                  if name in scope:
+                      val = bargs.get(name, scope[name])
+                  else:
+                      val = None
+                  if not val:
+                      val = m.group(2) or ""
+                  if not val:
+                      raise ValueError(f"{where}: ${name} has no value (a global ARG with a default, or build_args)")
+                  return val
+              out = VAR.sub(sub, s)
+              if "$" in out:
+                  raise ValueError(f"{where}: '{s}' uses a substitution base_verify doesn't resolve")
+              return out
+
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          images, stages, froms = {}, [], 0
+          def base(ref, where):
+              """A reference the build pulls as an image: pinned, from a mapped CSI repository."""
+              if not re.match(r"[A-Za-z0-9]", ref):
+                  err(f"{where}: '{ref}' doesn't start with a letter or digit"); return
+              name, at, digest = ref.partition("@")
+              if not at or not DIGEST.fullmatch(digest):
+                  err(f"{where}: '{ref}' is not pinned by digest (name@sha256:<64 hex>)"); return
+              slash = name.rfind("/")
+              if name.rfind(":") > slash:
+                  name = name[:name.rfind(":")]
+              parts = name.split("/")
+              if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+                  parts = parts[1:]
+              ns = parts[-2] if len(parts) >= 2 else ""
+              if ns not in repos:
+                  err(f"{where}: '{ref}' is not a CSI image: its namespace '{ns}' is not one of {', '.join(sorted(repos))}"); return
+              # Verified as name@digest: a tag beside the digest is ignored by the pull, so by cosign too.
+              images.setdefault(f"{name}@{digest}", (repos[ns], where))
+          def other(ref, where):
+              """--from= of COPY or RUN --mount: an earlier stage (name or index), or an image."""
+              if re.fullmatch(r"[0-9]+", ref) or ref.lower() in stages:
+                  return
+              if "$" in ref:
+                  err(f"{where}: '{ref}' uses a variable; base_verify can't tell a stage from an image"); return
+              base(ref, where)
+
+          gargs = {}
+          for ln, word, rest in instrs:
+              where = f"{path}:{ln}"
+              if word == "ARG" and not froms:
+                  try:
+                      toks = shlex.split(rest)
+                  except ValueError:
+                      err(f"{where}: cannot parse ARG"); continue
+                  for t in toks:
+                      k, eq, v = t.partition("=")
+                      gargs[k] = v if eq else ""
+              elif word == "FROM":
+                  froms += 1
+                  toks = rest.split()
+                  while toks and toks[0].startswith("--"):
+                      toks.pop(0)
+                  if len(toks) not in (1, 3) or (len(toks) == 3 and toks[1].upper() != "AS"):
+                      err(f"{where}: cannot parse FROM {rest}"); continue
+                  try:
+                      ref = expand(toks[0], where, gargs)
+                  except ValueError as e:
+                      err(str(e)); ref = None
+                  if ref is not None and ref.lower() not in stages and ref != "scratch":
+                      base(ref, where)
+                  stages.append(toks[2].lower() if len(toks) == 3 else f"#{froms - 1}")
+              elif word in ("COPY", "RUN"):
+                  # Flags come first. Their names and --mount's keys are compared case-insensitively (BuildKit
+                  # lower-cases mount keys: FROM= mounts an image); a quoted or valueless --from/--mount fails.
+                  for t in rest.split():
+                      if not t.startswith("--"):
+                          break
+                      flag, eq, val = t.partition("=")
+                      flag = flag.lower()
+                      if (word, flag) not in (("COPY", "--from"), ("RUN", "--mount")):
+                          continue
+                      if not eq or not val or QUOTING.search(val):
+                          err(f"{where}: '{t[:100]}' is quoted or has no value; base_verify reads only a plain {flag}=…"); continue
+                      if flag == "--from":
+                          other(val, where)
+                      else:
+                          for kv in val.split(","):
+                              k, _, v = kv.partition("=")
+                              if k.strip().lower() == "from":
+                                  other(v, where)
+          if not froms:
+              err(f"{path}: no FROM instruction found")
+          done()
+          def verified(digests):
+              # The boundary checks after each build read this: the digests cosign verified, nothing else.
+              with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+                  o.write("verified=" + " ".join(sorted(digests)) + "\n")
+          if not images:
+              verified(set())
+              print("no base image to verify: every stage is FROM scratch or an earlier stage"); sys.exit(0)
+
+          # SBE's images are signed by cosign v2 (security-actions sign), in the LEGACY `.sig` tag layout;
+          # cosign v3.1.4 must be told to read it (the same flags as verify-signatures.yml).
+          LAYOUT = ["--new-bundle-format=false", "--experimental-oci11=false"]
+          for ref, (repo, where) in images.items():
+              p = subprocess.run(["cosign", "verify"] + LAYOUT + [
+                  "--certificate-identity-regexp", ident, "--certificate-oidc-issuer", issuer,
+                  "--certificate-github-workflow-repository", repo, ref],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              if p.returncode != 0:
+                  why = (p.stderr.strip().splitlines() or [""])[-1][:300]
+                  err(f"{where}: {ref} is not signed by SBE's docker-release for {repo}: {why}")
+              else:
+                  print(f"✓ {where}: {ref} signed by SBE's docker-release at a release tag, built from {repo}")
+          done()
+          verified({ref.rpartition("@")[2] for ref in images})
+          print(f"✓ all {len(images)} base image(s) verified")
+          PY
+
       - name: Build (load for testing)
         id: build
         uses: docker/build-push-action@v7
@@ -321,6 +603,63 @@ jobs:
           platforms: linux/arm64
           cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
           cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
+
+      # ── THE BOUNDARY (ORCA's ruling on #39): what BuildKit PULLED, not what the walker read ──────────────────────
+      # The walker above is the early check: it stops plain cases before anything runs. This is the control. Every
+      # image in this build's own provenance (buildx's metadata, which carries `materials` even with attestations
+      # off, so nothing pushed or attested changes) must be a digest the walker sent to cosign and cosign verified.
+      # A parser difference nobody has written a fixture for still fails here, before anything is pushed. The
+      # same body runs after each push build (below, and in the push job): those builds pull again.
+      - name: Every image the test build pulled was verified (base_verify)
+        if: inputs.base_verify
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          VERIFIED: ${{ steps.base_verify.outputs.verified }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
 
       - name: The tested manifest
         id: tested
@@ -474,6 +813,59 @@ jobs:
       # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
+      # The push is a second build that pulls its bases again: the same boundary, before the tested-manifest check,
+      # the signature and the tag (the push is by digest, so a refusal leaves nothing tagged).
+      - name: Every image the push build pulled was verified (base_verify)
+        if: inputs.base_verify && inputs.push && inputs.verify_command == ''
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          VERIFIED: ${{ steps.base_verify.outputs.verified }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
       - name: The pushed image is the tested image
         id: pushed_manifest
         if: (inputs.push) && inputs.verify_command == ''
@@ -760,6 +1152,59 @@ jobs:
       # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
+      # The push is a second build that pulls its bases again: the same boundary, before the tested-manifest check,
+      # the signature and the tag (the push is by digest, so a refusal leaves nothing tagged).
+      - name: Every image the push build pulled was verified (base_verify)
+        if: inputs.base_verify
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          VERIFIED: ${{ needs.build.outputs.base_verified }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
       - name: The pushed image is the tested image
         id: pushed_manifest
         if: inputs.push
