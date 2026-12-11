@@ -109,8 +109,8 @@ run_case() {
   local name="$1" want="$2" text="$3" body="$4" bargs="${5:-}" db="${6:-$tmp/db.good}" c="$tmp/case"
   rm -rf "$c"; mkdir -p "$c"
   printf '%s\n' "$body" > "$c/Dockerfile"
-  : > "$c/cosign.log"
-  (cd "$c" && PATH="$tmp/bin:$PATH" COSIGN_LOG="$c/cosign.log" SIGDB="$db" \
+  : > "$c/cosign.log"; : > "$c/ghout"
+  (cd "$c" && PATH="$tmp/bin:$PATH" COSIGN_LOG="$c/cosign.log" SIGDB="$db" GITHUB_OUTPUT="$c/ghout" \
      DOCKERFILE=Dockerfile BUILD_ARGS="$bargs" IDENTITY_REGEXP="$P_IDENT" ISSUER="$P_ISSUER" REPOSITORIES="$P_REPOS" \
      bash "$tmp/verify.sh") > "$c/out" 2>&1
   local rc=$?
@@ -121,12 +121,14 @@ run_case() {
 }
 calls() { grep -c '^cosign verify' "$tmp/case/cosign.log"; }
 called_with() { grep -qF -- "$1" "$tmp/case/cosign.log"; }
+outv() { sed -n 's/^verified=//p' "$tmp/case/ghout"; }   # the verified set the walker hands the boundary
 
 echo "── passing controls ──"
 run_case "P1 one CSI base, signed by docker-release for its repository" 0 "✓ all 1 base image(s) verified" "FROM $GO
 RUN true"
 called_with "--certificate-github-workflow-repository sbe-devops/csi-golang $GO" && ok "P1 cosign was asked for sbe-devops/csi-golang, by the image's own path" || bad "P1 repository" "$(cat "$tmp/case/cosign.log")"
 called_with "--certificate-identity-regexp $P_IDENT --certificate-oidc-issuer $ISS" && ok "P1 cosign got the identity regexp and the issuer" || bad "P1 identity" "$(cat "$tmp/case/cosign.log")"
+[ "$(outv)" = "${GO##*@}" ] && ok "P1 the verified set handed to the boundary is exactly that digest" || bad "P1 verified output" "'$(outv)'"
 
 run_case "P2 multi-stage: two CSI bases, a stage, COPY --from the stage" 0 "✓ all 2 base image(s) verified" "FROM $GO AS build
 RUN go build ./...
@@ -134,6 +136,7 @@ FROM $AL
 COPY --from=build /out /out
 COPY --from=0 /etc/x /etc/x"
 [ "$(calls)" = 2 ] && ok "P2 exactly two cosign calls (the stage and the index are not images)" || bad "P2 calls" "$(calls)"
+[ "$(outv)" = "$(printf '%s\n' "${GO##*@}" "${AL##*@}" | sort | tr '\n' ' ' | sed 's/ $//')" ] && ok "P2 the verified set is both digests" || bad "P2 verified output" "'$(outv)'"
 
 run_case "P3 a global ARG's default names the base" 0 "✓ all 1 base image(s) verified" "ARG BASE_IMAGE=$PY
 FROM \${BASE_IMAGE}"
@@ -168,6 +171,7 @@ FROM \`
 
 run_case "P10 FROM scratch only: nothing to verify" 0 "no base image to verify" "FROM scratch
 COPY x /x"
+grep -qx 'verified=' "$tmp/case/ghout" && ok "P10 an empty verified set is still written (the boundary then allows no image)" || bad "P10 verified output" "$(cat "$tmp/case/ghout")"
 
 run_case "P11 a tag beside the digest is fine (the digest is what is pulled)" 0 "✓ all 1 base image(s) verified" "FROM ${GO%@*}:latest@$(d 1)"
 called_with "--certificate-github-workflow-repository sbe-devops/csi-golang $GO" && ! called_with ":latest@" && ok "P11 cosign verified name@digest, the tag dropped" || bad "P11 ref" "$(cat "$tmp/case/cosign.log")"
@@ -224,7 +228,7 @@ FROM $UNSIGNED AS b
 FROM $HOST/csi-python/python3-14@$(d 7)"
 [ "$(calls)" = 3 ] && ok "F23 every base was checked, not just up to the first failure" || bad "F23 calls" "$(calls)"
 mkdir -p "$tmp/case"
-if ! (cd "$tmp/case" && PATH="$tmp/bin:$PATH" COSIGN_LOG=/dev/null SIGDB="$tmp/db.good" DOCKERFILE=Nope BUILD_ARGS="" IDENTITY_REGEXP="$P_IDENT" ISSUER="$P_ISSUER" REPOSITORIES="$P_REPOS" bash "$tmp/verify.sh") > "$tmp/o24" 2>&1 \
+if ! (cd "$tmp/case" && PATH="$tmp/bin:$PATH" GITHUB_OUTPUT=/dev/null COSIGN_LOG=/dev/null SIGDB="$tmp/db.good" DOCKERFILE=Nope BUILD_ARGS="" IDENTITY_REGEXP="$P_IDENT" ISSUER="$P_ISSUER" REPOSITORIES="$P_REPOS" bash "$tmp/verify.sh") > "$tmp/o24" 2>&1 \
    && grep -qF "cannot read the Dockerfile 'Nope'" "$tmp/o24"; then ok "F24 a missing Dockerfile fails, by name"; else bad "F24" "$(cat "$tmp/o24")"; fi
 run_case "F27 the namespace is the segment BEFORE the image, not anywhere in the path" 1 "its namespace 'extra'" "FROM $HOST/csi-golang/extra/golang1-26@$(d 1)"
 echo "── PROOF's 🔁 on 437d8f3: shapes BuildKit reads differently, now refused ──"
@@ -276,6 +280,21 @@ FROM b
 B"
 run_case "P14 a --mount with no from= (cache) needs nothing" 0 "✓ all 1 base image(s) verified" "FROM $GO
 RUN --mount=type=cache,target=/root/.cache --network=none true"
+echo "── PROOF's 🔁 on 61afe44: a TAB after the instruction word, and words that aren't instructions ──"
+TAB="$(printf '\t')"
+run_case "N10 FROM<TAB>image is a FROM (PROOF: the final image's base)" 1 "'proofevil:1' is not pinned by digest" "FROM $GO AS b
+RUN echo built > /out
+FROM${TAB}proofevil:1
+COPY --from=b /out /out"
+run_case "N7 RUN<TAB>--mount from= an image" 1 "'proofevil:1' is not pinned by digest" "FROM $GO
+RUN${TAB}--mount=type=bind,from=proofevil:1,target=/x cat /x/marker"
+run_case "N9 COPY<TAB>--from= an image" 1 "'proofevil:1' is not pinned by digest" "FROM $GO AS b
+COPY${TAB}--from=proofevil:1 /marker /m"
+run_case "N11 a TAB-separated stage name is still recorded" 0 "✓ all 1 base image(s) verified" "FROM${TAB}$GO${TAB}AS${TAB}b
+FROM scratch
+COPY --from=b /x /x"
+run_case "N12 a word that is not an instruction fails" 1 "'FRM' is not a Dockerfile instruction" "FROM $GO
+FRM proofevil:1"
 run_case "F25 a malformed build_args line" 1 "is not KEY=VALUE" "FROM $GO" "just-a-word"
 run_case "F26 a crashed parse is not a pass (FROM with junk)" 1 "cannot parse FROM" "FROM $GO junk"
 
@@ -284,6 +303,48 @@ printf '#!/bin/sh\necho not cosign\n' > "$tmp/bin/cosign-fake"; chmod +x "$tmp/b
 mkdir -p "$tmp/fakebin"; cp "$tmp/bin/cosign-fake" "$tmp/fakebin/cosign"
 if PATH="$tmp/fakebin:$PATH" bash "$tmp/checksum.sh" > "$tmp/ck" 2>&1; then bad "C1 any cosign binary is refused" "it passed"
 elif grep -qF "not v3.1.4's" "$tmp/ck"; then ok "C1 a cosign binary that isn't v3.1.4 is refused"; else bad "C1" "$(cat "$tmp/ck")"; fi
+
+echo "── the boundary: every image in the build's provenance was verified ──"
+BNAME='Every image the test build pulled was verified (base_verify)'
+BOUNDARY="$(step run "$BNAME")" || exit 2
+printf '%s\n' "$BOUNDARY" > "$tmp/boundary.sh"
+DG="${GO##*@}" DE="$(d 8)"
+V02='"buildType":"https://mobyproject.org/buildkit@v1"'
+mat() { printf '{"uri":"pkg:docker/%s","digest":{"sha256":"%s"}}' "$1" "${2#sha256:}"; }
+# bcase <name> <want rc> <want text> <VERIFIED> <METADATA json>
+bcase() {
+  (VERIFIED="$4" METADATA="$5" bash "$tmp/boundary.sh") > "$tmp/bout" 2>&1
+  local rc=$?
+  if [ "$2" = 0 ] && [ "$rc" -ne 0 ]; then bad "$1" "want pass, got rc $rc: $(grep -m1 '::error' "$tmp/bout" | cut -c1-300)"; return; fi
+  if [ "$2" != 0 ] && [ "$rc" -eq 0 ]; then bad "$1" "want refusal, got pass: $(tail -1 "$tmp/bout")"; return; fi
+  if ! grep -qF -- "$3" "$tmp/bout"; then bad "$1" "rc $rc as wanted, but no '$3' in: $(tr '\n' ' ' < "$tmp/bout" | cut -c1-300)"; return; fi
+  ok "$1"
+}
+bcase "B1 every image pulled was verified" 0 "✓ BuildKit pulled 1 image(s), every one verified" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "$HOST/csi-golang/golang1-26?digest=$DG" "$DG")]}}"
+bcase "B2 FROM scratch: no materials at all" 0 "✓ BuildKit pulled 0 image(s)" "" \
+  "{\"buildx.build.provenance\":{$V02,\"invocation\":{}}}"
+bcase "B3 a non-image material (git) is listed, not checked" 0 "not an image, not checked here: https://github.com/x/y.git" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "$HOST/csi-golang/golang1-26" "$DG"),{\"uri\":\"https://github.com/x/y.git\",\"digest\":{\"sha1\":\"ab\"}}]}}"
+bcase "B4 SLSA v1 resolvedDependencies, verified" 0 "every one verified" "$DG" \
+  "{\"buildx.build.provenance\":{\"buildDefinition\":{\"buildType\":\"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md\",\"resolvedDependencies\":[$(mat "x/csi-golang/y" "$DG")]}}}"
+bcase "B5 an image pulled but never verified (what N10 does)" 1 "which base_verify never verified" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "$HOST/csi-golang/golang1-26" "$DG"),$(mat "docker.io/library/proofevil@1" "$DE")]}}"
+bcase "B6 SLSA v1, an unverified image" 1 "never verified" "$DG" \
+  "{\"buildx.build.provenance\":{\"buildDefinition\":{\"buildType\":\"https://github.com/moby/buildkit/blob/master/docs/attestations/slsa-definitions.md\",\"resolvedDependencies\":[$(mat "proofevil@1" "$DE")]}}}"
+bcase "B7 an image material with no digest" 1 "with no digest in its provenance" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[{\"uri\":\"pkg:docker/proofevil@1\"}]}}"
+bcase "B8 no metadata at all" 1 "holds no provenance" "$DG" ""
+bcase "B9 metadata that isn't JSON" 1 "holds no provenance" "$DG" "{not json"
+bcase "B10 metadata without provenance" 1 "holds no provenance" "$DG" '{"containerimage.digest":"sha256:00"}'
+bcase "B11 a provenance shape it doesn't know" 1 "a shape base_verify doesn't know" "$DG" \
+  "{\"buildx.build.provenance\":{\"buildType\":\"https://example.com/other\",\"materials\":[]}}"
+bcase "B12 materials that aren't a list" 1 "are not a list of entries" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":{\"uri\":\"pkg:docker/x\"}}}"
+bcase "B13 a malformed verified set fails, even when every material matches" 1 "the verified set is not a list of digests" "junk $DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "x/csi-golang/y" "$DG")]}}"
+bcase "B14 nothing verified, an image pulled" 1 "never verified" "" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "x/csi-golang/y" "$DG")]}}"
 
 echo "── wiring ──"
 python3 - "$wf" > "$tmp/wiring" 2>&1 <<'PY'
@@ -296,7 +357,30 @@ bv = [s for s in steps if "(base_verify)" in (s.get("name") or "")]
 def check(cond, msg):
     print(("✅ " if cond else "❌ FAIL  ") + msg)
 check(inp.get("type") == "boolean" and inp.get("default") is False and inp.get("required") is False, "W1 base_verify is an optional boolean, default false")
-check(len(bv) == 3 and all(s.get("if") == "inputs.base_verify" for s in bv), "W2 all three base_verify steps are gated on inputs.base_verify, exactly")
+gate = {"Install cosign (base_verify)": "inputs.base_verify", "cosign is v3.1.4, by checksum (base_verify)": "inputs.base_verify",
+        "Verify the base images (base_verify)": "inputs.base_verify",
+        "Every image the test build pulled was verified (base_verify)": "inputs.base_verify",
+        "Every image the push build pulled was verified (base_verify)": "inputs.base_verify && inputs.push && inputs.verify_command == ''"}
+check(len(bv) == 5 and all(gate.get(s["name"]) == s.get("if") for s in bv), "W2 the five base_verify steps of the build job are each gated on base_verify, exactly")
+# The boundary (ORCA's ruling): after EVERY build, in both jobs, before anything is signed, tagged or released.
+pj = w["jobs"]["push"]["steps"]; pnames = [s.get("name") for s in pj]
+BN_T, BN_P = "Every image the test build pulled was verified (base_verify)", "Every image the push build pulled was verified (base_verify)"
+bodies = {steps[names.index(BN_T)]["run"], steps[names.index(BN_P)]["run"], pj[pnames.index(BN_P)]["run"]}
+check(len(bodies) == 1, "W11 the three boundary steps run one identical body")
+t = names.index(BN_T)
+check(names.index("Build (load for testing)") < t < names.index("The tested manifest") and t < names.index("Push to ECR"), "W12 the test-build boundary runs right after the test build, before anything else uses it or pushes")
+check(steps[t]["env"] == {"METADATA": "${{ steps.build.outputs.metadata }}", "VERIFIED": "${{ steps.base_verify.outputs.verified }}"}, "W13 ...on that build's own metadata and the walker's verified set")
+pb = names.index(BN_P)
+later = [names.index(n) for n in ("The pushed image is the tested image", "Sign image", "Attest SBOM", "Sign the arm64 image", "Tag the release", "Record the digest")]
+check(names.index("Push to ECR") < pb < min(later), "W14 the build job's push boundary runs after its push build, before the manifest check, signing and the tag")
+check(steps[pb]["env"] == {"METADATA": "${{ steps.push.outputs.metadata }}", "VERIFIED": "${{ steps.base_verify.outputs.verified }}"}, "W15 ...on the push build's own metadata")
+qb = pnames.index(BN_P)
+plater = [pnames.index(n) for n in ("The pushed image is the tested image", "Sign image", "Attest SBOM", "Tag the release")]
+check(pnames.index("Push to ECR") < qb < min(plater) and pj[qb].get("if") == "inputs.base_verify", "W16 the push job's boundary runs after its push build, before the manifest check, signing and the tag")
+check(pj[qb]["env"] == {"METADATA": "${{ steps.push.outputs.metadata }}", "VERIFIED": "${{ needs.build.outputs.base_verified }}"}
+      and w["jobs"]["build"]["outputs"].get("base_verified") == "${{ steps.base_verify.outputs.verified }}", "W17 ...on its own build's metadata and the build job's verified set")
+bp = [s for s in steps if s.get("id") == "push"][0]["with"]
+check(all("provenance" not in s.get("with", {}) for s in steps + pj if "build-push-action" in str(s.get("uses", ""))), "W18 no build changes its provenance setting: the boundary reads buildx metadata, nothing pushed or attested changes")
 v = names.index("Verify the base images (base_verify)")
 check(names.index("Login to ECR") < v and names.index("Login to base image ECR") < v, "W3 the check runs after both registry logins")
 check(v < names.index("Build (load for testing)") and all(i > v for i, s in enumerate(steps) if "build-push-action" in str(s.get("uses", ""))), "W4 the check runs before every build in the job")

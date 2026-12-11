@@ -147,6 +147,8 @@ on:
           outside those repositories, an ARG with no value, or a `# syntax=` frontend fails the job before
           anything is built. Stages and `scratch` are skipped. The base registry's login
           (base_image_role_arn) must be able to read the signatures, which sit next to each image.
+          THE BOUNDARY is after each build: every image in BuildKit's own provenance of that build must
+          be a digest verified here, or the job fails before anything is signed, tagged or released.
         required: false
         type: boolean
         default: false
@@ -196,6 +198,7 @@ jobs:
       tested_manifest: ${{ steps.tested.outputs.manifest }}
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
+      base_verified: ${{ steps.base_verify.outputs.verified }}
     steps:
       # 🔴 CALLER INPUTS ARE DATA. Every value reaches a script through env: and is quoted,
       # never pasted into run: with an expression (tests/no-expr-in-run.py fails the build if
@@ -350,6 +353,7 @@ jobs:
       #    before the image name (…/csi-golang/golang1-26 → sbe-devops/csi-golang). That holds through a
       #    pull-through-cache prefix (…/<prefix>/csi-golang/golang1-26). Namespaces not in the map fail.
       - name: Verify the base images (base_verify)
+        id: base_verify
         if: inputs.base_verify
         env:
           DOCKERFILE: ${{ inputs.dockerfile }}
@@ -408,6 +412,8 @@ jobs:
           # Logical instructions: continuations joined, comment lines inside them dropped, heredoc bodies skipped.
           # Only the shapes this walker reads EXACTLY as BuildKit does are accepted; anything else fails the job,
           # never a guess (PROOF on #39: a guessed heredoc hid a FROM; a guessed --mount key hid an image).
+          INSTRUCTIONS = {"ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "HEALTHCHECK", "LABEL",
+                          "MAINTAINER", "ONBUILD", "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR"}
           QUOTING = re.compile(r"[\"'`\\]")
           HEREDOC_WORD = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
           def heredocs(word, rest, where):
@@ -440,8 +446,13 @@ jobs:
               text = buf.strip()
               if not text or text.startswith("#"):
                   continue
-              word, _, rest = text.partition(" ")
+              # The instruction word ends at ANY whitespace, as in BuildKit (PROOF on 61afe44: `FROM<TAB>img` was
+              # one unknown word, so the line was skipped). A word that isn't an instruction fails: BuildKit
+              # refuses it too, so refusing costs nothing, and no misread line can ever be skipped silently.
+              word, rest = re.match(r"(\S+)\s*(.*)", text, re.S).groups()
               word = word.upper()
+              if word not in INSTRUCTIONS:
+                  err(f"{path}:{start}: '{word[:40]}' is not a Dockerfile instruction base_verify knows"); continue
               if "<<" in rest:
                   for strip_tabs, delim in heredocs(word, rest, f"{path}:{start}"):
                       while True:
@@ -545,7 +556,12 @@ jobs:
           if not froms:
               err(f"{path}: no FROM instruction found")
           done()
+          def verified(digests):
+              # The boundary checks after each build read this: the digests cosign verified, nothing else.
+              with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+                  o.write("verified=" + " ".join(sorted(digests)) + "\n")
           if not images:
+              verified(set())
               print("no base image to verify: every stage is FROM scratch or an earlier stage"); sys.exit(0)
 
           # SBE's images are signed by cosign v2 (security-actions sign), in the LEGACY `.sig` tag layout;
@@ -562,6 +578,7 @@ jobs:
               else:
                   print(f"✓ {where}: {ref} signed by SBE's docker-release at a release tag, built from {repo}")
           done()
+          verified({ref.rpartition("@")[2] for ref in images})
           print(f"✓ all {len(images)} base image(s) verified")
           PY
 
@@ -586,6 +603,63 @@ jobs:
           platforms: linux/arm64
           cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
           cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
+
+      # ── THE BOUNDARY (ORCA's ruling on #39): what BuildKit PULLED, not what the walker read ──────────────────────
+      # The walker above is the early check: it stops plain cases before anything runs. This is the control. Every
+      # image in this build's own provenance (buildx's metadata, which carries `materials` even with attestations
+      # off, so nothing pushed or attested changes) must be a digest the walker sent to cosign and cosign verified.
+      # A parser difference nobody has written a fixture for still fails here, before anything is pushed. The
+      # same body runs after each push build (below, and in the push job): those builds pull again.
+      - name: Every image the test build pulled was verified (base_verify)
+        if: inputs.base_verify
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          VERIFIED: ${{ steps.base_verify.outputs.verified }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
 
       - name: The tested manifest
         id: tested
@@ -739,6 +813,59 @@ jobs:
       # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
+      # The push is a second build that pulls its bases again: the same boundary, before the tested-manifest check,
+      # the signature and the tag (the push is by digest, so a refusal leaves nothing tagged).
+      - name: Every image the push build pulled was verified (base_verify)
+        if: inputs.base_verify && inputs.push && inputs.verify_command == ''
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          VERIFIED: ${{ steps.base_verify.outputs.verified }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
       - name: The pushed image is the tested image
         id: pushed_manifest
         if: (inputs.push) && inputs.verify_command == ''
@@ -1025,6 +1152,59 @@ jobs:
       # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
       # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
       # equal manifest digests mean the same config and layers.
+      # The push is a second build that pulls its bases again: the same boundary, before the tested-manifest check,
+      # the signature and the tag (the push is by digest, so a refusal leaves nothing tagged).
+      - name: Every image the push build pulled was verified (base_verify)
+        if: inputs.base_verify
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          VERIFIED: ${{ needs.build.outputs.base_verified }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
       - name: The pushed image is the tested image
         id: pushed_manifest
         if: inputs.push

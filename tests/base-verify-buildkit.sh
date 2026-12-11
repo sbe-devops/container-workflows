@@ -9,6 +9,8 @@
 # And it must be able to fail: each `evil:` fixture is built ANYWAY, and its provenance must hold an image that
 # isn't the base (BuildKit really pulls it), so the walker's refusal is what stands between it and the build.
 # Against the walker at 437d8f3, PROOF's three shapes break the property (run it with that file to see).
+# And the BOUNDARY (the step after each build, reading this provenance) must fail every evil fixture by itself,
+# with the walker forced to pass: that is what makes it the boundary and the walker only the early check.
 #
 # Signatures are not under test here (tests/base-verify.sh and the canary do that): cosign is a stub that
 # accepts every ref and logs it. Needs docker with buildx, a registry at $REGISTRY reachable from the builder,
@@ -32,6 +34,9 @@ w = yaml.safe_load(open(sys.argv[1]))
 s = [s for s in w["jobs"]["build"]["steps"] if s.get("name") == "Verify the base images (base_verify)"]
 assert len(s) == 1, s
 open(sys.argv[2] + "/verify.sh", "w").write(s[0]["run"])
+b = [s for s in w["jobs"]["build"]["steps"] if s.get("name") == "Every image the test build pulled was verified (base_verify)"]
+assert len(b) == 1, b
+open(sys.argv[2] + "/boundary.sh", "w").write(b[0]["run"])
 json.dump({k: s[0]["env"][k] for k in ("IDENTITY_REGEXP", "ISSUER", "REPOSITORIES")}, open(sys.argv[2] + "/policy.json", "w"))
 PY
 pol() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$tmp/policy.json" "$1"; }
@@ -64,13 +69,14 @@ fixture() {
   local kind="$1" name="$2" c="$tmp/f"
   rm -rf "$c"; mkdir -p "$c"
   printf '%s\n' "$3" | sed -e "s#@BASE@#$BASE#g" -e "s#@EVIL@#$EVIL#g" > "$c/Dockerfile"
-  : > "$c/verified"
-  (cd "$c" && PATH="$tmp/bin:$PATH" VERIFIED_LOG="$c/verified" DOCKERFILE=Dockerfile BUILD_ARGS="" \
+  : > "$c/verified"; : > "$c/ghout"
+  (cd "$c" && PATH="$tmp/bin:$PATH" VERIFIED_LOG="$c/verified" GITHUB_OUTPUT="$c/ghout" DOCKERFILE=Dockerfile BUILD_ARGS="" \
      IDENTITY_REGEXP="$(pol IDENTITY_REGEXP)" ISSUER="$(pol ISSUER)" REPOSITORIES="$(pol REPOSITORIES)" \
      bash "$tmp/verify.sh") > "$c/walker" 2>&1
   local rc=$?
-  if ! BUILDX_METADATA_PROVENANCE=max docker buildx build "${builder[@]}" --platform linux/arm64 --no-cache \
-        --provenance=mode=max --metadata-file "$c/meta.json" --output "type=oci,dest=$c/out.tar" "$c" > "$c/build" 2>&1; then
+  # Built as docker-release's test build is: buildx's defaults, no provenance flag, no metadata env.
+  if ! docker buildx build "${builder[@]}" --platform linux/arm64 --no-cache \
+        --metadata-file "$c/meta.json" --output "type=oci,dest=$c/out.tar" "$c" > "$c/build" 2>&1; then
     bad "$name" "BuildKit could not build the fixture: $(tail -3 "$c/build" | tr '\n' ' ' | cut -c1-300)"; return
   fi
   # Every image BuildKit pulled, by digest, from its own provenance (SLSA v0.2 materials or v1 resolvedDependencies).
@@ -107,8 +113,26 @@ PY
   if [ "$kind" = good ] && [ "$rc" -ne 0 ]; then
     bad "$name" "base_verify refused a fixture it should accept: $(grep -m1 '::error' "$c/walker" | cut -c1-300)"; return
   fi
-  if [ "$rc" -eq 0 ]; then ok "$name: passed, and BuildKit pulled only verified images ($(grep -c . "$c/pulled"))"
-  else ok "$name: refused ($(grep -m1 '::error' "$c/walker" | sed 's/.*base_verify:://' | cut -c1-120)); BuildKit would have pulled $others unverified"; fi
+  # THE BOUNDARY, the shipped step on this real build's metadata. (a) With the walker's own verified set: it
+  # must pass a good fixture. (b) With the walker MADE TO PASS (the verified set is just the base, as a walker
+  # that misread the file would hand over): it must fail every evil fixture by itself (ORCA's test for #39).
+  local meta brc_own=-1 brc_forced
+  meta="$(cat "$c/meta.json")"
+  if [ "$rc" -eq 0 ]; then
+    (VERIFIED="$(sed -n 's/^verified=//p' "$c/ghout")" METADATA="$meta" bash "$tmp/boundary.sh") > "$c/b_own" 2>&1; brc_own=$?
+  fi
+  (VERIFIED="$base_d" METADATA="$meta" bash "$tmp/boundary.sh") > "$c/b_forced" 2>&1; brc_forced=$?
+  if [ "$kind" = good ] && [ "$brc_own" -ne 0 ]; then
+    bad "$name" "the boundary refused a good build: $(grep -m1 '::error' "$c/b_own" | cut -c1-300)"; return
+  fi
+  if [ "$kind" = evil ] && { [ "$brc_forced" -eq 0 ] || ! grep -qF "never verified" "$c/b_forced"; }; then
+    bad "$name" "with the walker made to pass, the boundary did NOT fail: $(tail -2 "$c/b_forced" | tr '\n' ' ' | cut -c1-300)"; return
+  fi
+  if [ "$kind" = good ] && [ "$brc_forced" -ne 0 ]; then
+    bad "$name" "the boundary refused a good build given the base's digest: $(grep -m1 '::error' "$c/b_forced" | cut -c1-300)"; return
+  fi
+  if [ "$rc" -eq 0 ]; then ok "$name: walker and boundary pass; BuildKit pulled only verified images ($(grep -c . "$c/pulled"))"
+  else ok "$name: walker refused ($(grep -m1 '::error' "$c/walker" | sed 's/.*base_verify:://' | cut -c1-90)); with the walker forced to pass, the boundary refused too ($(grep -m1 'never verified' "$c/b_forced" | sed 's/.*BuildKit pulled //' | cut -c1-70))"; fi
 }
 
 fixture good "G1 one base" "FROM @BASE@
@@ -140,6 +164,15 @@ RUN true \\
 EOF"
 fixture evil "E4 COPY --from an image" "FROM @BASE@
 COPY --from=@EVIL@ /marker /m"
+TAB="$(printf '\t')"
+fixture evil "E6 PROOF N10: FROM<TAB>image, the final image's base" "FROM @BASE@ AS b
+RUN echo built > /out
+FROM${TAB}@EVIL@
+COPY --from=b /out /out"
+fixture evil "E7 PROOF N7: RUN<TAB>--mount from= an image" "FROM @BASE@
+RUN${TAB}--mount=type=bind,from=@EVIL@,target=/x cat /x/marker"
+fixture evil "E8 PROOF N9: COPY<TAB>--from= an image" "FROM @BASE@
+COPY${TAB}--from=@EVIL@ /marker /m"
 fixture evil "E5 a plain FROM of an unverified image" "FROM @EVIL@ AS e
 FROM @BASE@
 COPY --from=e /marker /m"

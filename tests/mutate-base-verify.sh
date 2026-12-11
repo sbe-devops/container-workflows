@@ -6,7 +6,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wf="$here/../.github/workflows/docker-release.yml"
-EXPECTED=37
+EXPECTED=48
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/bvermut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -64,6 +64,18 @@ mutate "P12 # syntax= is allowed"                           's/              if 
 mutate "P13 BUILDKIT_SYNTAX is allowed"                     's/if "BUILDKIT_SYNTAX" in bargs:/if False:/'
 mutate "P14 no FROM at all passes"                          's/if not froms:\n/if False:\n/'
 mutate "P15 problems don't fail the job"                    's/              if errors:\n/              if False:\n/'
+# PROOF's 🔁 on 61afe44: the instruction word, and ORCA's boundary (each boundary mutant changes all three copies)
+mutate "T1  the instruction word ends at a space again"      's/word, rest = re\.match\(r"\(\\S\+\)\\s\*\(\.\*\)", text, re\.S\)\.groups\(\)/word, _, rest = text.partition(" ")/'
+mutate "T2  a word that isn't an instruction is skipped"     's/if word not in INSTRUCTIONS:/if False:/'
+mutate "V1  the walker hands the boundary nothing"           's/verified\(\{ref\.rpartition\("\@"\)\[2\] for ref in images\}\)/verified(set())/'
+mutate "BD1 an unverified image is allowed"                  's/elif got not in verified:/elif False:/g'
+mutate "BD2 no provenance passes"                            's/if not isinstance\(prov, dict\) or not prov:/if False:/g'
+mutate "BD3 an unknown provenance shape passes as empty"     's/fail\(f"the build.s provenance has a shape/deps = []; print(f"the build provenance has a shape/g'
+mutate "BD4 materials that aren't a list are read anyway"   's/if not isinstance\(deps, list\) or not all\(isinstance\(d, dict\) for d in deps\):/if False:/g'
+mutate "BD5 a malformed verified set is used anyway"         's/if not all\(DIGEST\.fullmatch\(d\) for d in verified\):/if False:/g'
+mutate "BD6 unverified images don't fail the job"           's/          if bad:\n              fail\(/          if False:\n              fail(/g'
+mutate "WB1 the push job's boundary never runs"              's/(      - name: Every image the push build pulled was verified \(base_verify\)\n        if: )inputs\.base_verify\n(        env:\n          METADATA: \$\{\{ steps\.push\.outputs\.metadata \}\}\n          VERIFIED: \$\{\{ needs\.build)/$1false\n$2/'
+mutate "WB2 the test-build boundary reads another build"     's/(test build pulled was verified \(base_verify\)\n        if: inputs\.base_verify\n        env:\n          METADATA: \$\{\{ steps\.)build(\.outputs\.metadata)/$1push$2/'
 # The binary and the wiring
 mutate "C1  any cosign binary is accepted"                  's/\[ "\$got" = "\$want" \] \|\| \{ echo "::error::cosign hashes to \$got, not v3\.1\.4.s \$want"; exit 1; \}\n(\s*cosign version 2>&1 \| grep -E .\^GitVersion:. \|\| true\n\n\s*# The policy is CONSTANT)/true\n$1/'
 mutate "W1  the check runs before the primary ECR login"    's/(      - name: Login to ECR\n        uses: aws-actions\/amazon-ecr-login\@v2\n\n)(.*?)(      - name: Build \(load for testing\)\n)/$2$1$3/s'
