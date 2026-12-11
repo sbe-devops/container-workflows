@@ -180,6 +180,29 @@ run_case "P12 RUN --mount from a stage is skipped" 0 "✓ all 1 base image(s) ve
 FROM scratch
 RUN --mount=type=bind,from=deps,source=/x,target=/x true"
 
+echo "── the required set: the bases the FINAL stage reaches (PROOF's reverse check) ──"
+outr() { sed -n 's/^required=//p' "$tmp/case/ghout"; }
+srt() { printf '%s\n' "$@" | sort | tr '\n' ' ' | sed 's/ $//'; }
+run_case "R1 an unused stage's base is verified, but not required (BuildKit skips that stage)" 0 "✓ all 2 base image(s) verified" "FROM $AL AS unused
+RUN echo never
+FROM $GO AS used
+RUN echo hi > /o
+FROM scratch
+COPY --from=used /o /o"
+[ "$(outv)" = "$(srt "${GO##*@}" "${AL##*@}")" ] && [ "$(outr)" = "${GO##*@}" ] && ok "R1 verified = both, required = only the used stage's base" || bad "R1 sets" "verified '$(outv)' required '$(outr)'"
+run_case "R2 a chain of stages: FROM <stage>, COPY --from=<index>, RUN --mount from=<stage>" 0 "✓ all 3 base image(s) verified" "FROM $GO AS a
+FROM a AS b
+FROM $AL AS c
+FROM $PY
+COPY --from=1 /x /x
+RUN --mount=type=bind,from=c,target=/c true"
+[ "$(outr)" = "$(srt "${GO##*@}" "${AL##*@}" "${PY##*@}")" ] && ok "R2 every base the final stage reaches, through each kind of edge, is required" || bad "R2 required" "'$(outr)'"
+run_case "R3 the final stage's own base is required; an earlier unreached one is not" 0 "✓ all 2 base image(s) verified" "FROM $GO AS tools
+FROM $AL"
+[ "$(outr)" = "${AL##*@}" ] && ok "R3 required = the final stage's base only" || bad "R3 required" "'$(outr)'"
+run_case "R4 COPY --from an image in the final stage is required" 0 "✓ all 1 base image(s) verified" "FROM scratch
+COPY --from=$GO /x /x"
+[ "$(outr)" = "${GO##*@}" ] && ok "R4 required = the image copied from" || bad "R4 required" "'$(outr)'"
 echo "── refusals ──"
 run_case "F1 a base pinned by tag only" 1 "is not pinned by digest" "FROM ${GO%@*}:latest"
 [ "$(calls)" = 0 ] && ok "F1 nothing was verified (refused before cosign)" || bad "F1 calls" "$(calls)"
@@ -312,8 +335,8 @@ DG="${GO##*@}" DE="$(d 8)"
 V02='"buildType":"https://mobyproject.org/buildkit@v1"'
 mat() { printf '{"uri":"pkg:docker/%s","digest":{"sha256":"%s"}}' "$1" "${2#sha256:}"; }
 # bcase <name> <want rc> <want text> <VERIFIED> <METADATA json>
-bcase() {
-  (VERIFIED="$4" METADATA="$5" bash "$tmp/boundary.sh") > "$tmp/bout" 2>&1
+bcase() {  # ... [REQUIRED]
+  (VERIFIED="$4" METADATA="$5" REQUIRED="${6:-}" bash "$tmp/boundary.sh") > "$tmp/bout" 2>&1
   local rc=$?
   if [ "$2" = 0 ] && [ "$rc" -ne 0 ]; then bad "$1" "want pass, got rc $rc: $(grep -m1 '::error' "$tmp/bout" | cut -c1-300)"; return; fi
   if [ "$2" != 0 ] && [ "$rc" -eq 0 ]; then bad "$1" "want refusal, got pass: $(tail -1 "$tmp/bout")"; return; fi
@@ -346,6 +369,15 @@ bcase "B13 a malformed verified set fails, even when every material matches" 1 "
 bcase "B14 nothing verified, an image pulled" 1 "never verified" "" \
   "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "x/csi-golang/y" "$DG")]}}"
 
+bcase "B15 the reverse check: every required base IS in the record" 0 "every one verified" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "x/csi-golang/y" "$DG")]}}" "$DG"
+bcase "B16 a required base missing from the record fails (a partial record)" 1 "doesn't record pulling it" "$DG $DE" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "x/csi-golang/y" "$DG")]}}" "$DG $DE"
+bcase "B17 no materials at all, with a required base: not \"0 images pulled\" (PROOF)" 1 "doesn't record pulling it" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"invocation\":{}}}" "$DG"
+bcase "B18 a required digest that was never verified" 1 "not a subset of the verified set" "$DG" \
+  "{\"buildx.build.provenance\":{$V02,\"materials\":[$(mat "x/csi-golang/y" "$DG")]}}" "$DG $DE"
+
 echo "── wiring ──"
 python3 - "$wf" > "$tmp/wiring" 2>&1 <<'PY'
 import sys, yaml
@@ -369,16 +401,17 @@ bodies = {steps[names.index(BN_T)]["run"], steps[names.index(BN_P)]["run"], pj[p
 check(len(bodies) == 1, "W11 the three boundary steps run one identical body")
 t = names.index(BN_T)
 check(names.index("Build (load for testing)") < t < names.index("The tested manifest") and t < names.index("Push to ECR"), "W12 the test-build boundary runs right after the test build, before anything else uses it or pushes")
-check(steps[t]["env"] == {"METADATA": "${{ steps.build.outputs.metadata }}", "VERIFIED": "${{ steps.base_verify.outputs.verified }}"}, "W13 ...on that build's own metadata and the walker's verified set")
+check(steps[t]["env"] == {"METADATA": "${{ steps.build.outputs.metadata }}", "VERIFIED": "${{ steps.base_verify.outputs.verified }}", "REQUIRED": "${{ steps.base_verify.outputs.required }}"}, "W13 ...on that build's own metadata and the walker's verified set")
 pb = names.index(BN_P)
 later = [names.index(n) for n in ("The pushed image is the tested image", "Sign image", "Attest SBOM", "Sign the arm64 image", "Tag the release", "Record the digest")]
 check(names.index("Push to ECR") < pb < min(later), "W14 the build job's push boundary runs after its push build, before the manifest check, signing and the tag")
-check(steps[pb]["env"] == {"METADATA": "${{ steps.push.outputs.metadata }}", "VERIFIED": "${{ steps.base_verify.outputs.verified }}"}, "W15 ...on the push build's own metadata")
+check(steps[pb]["env"] == {"METADATA": "${{ steps.push.outputs.metadata }}", "VERIFIED": "${{ steps.base_verify.outputs.verified }}", "REQUIRED": "${{ steps.base_verify.outputs.required }}"}, "W15 ...on the push build's own metadata")
 qb = pnames.index(BN_P)
 plater = [pnames.index(n) for n in ("The pushed image is the tested image", "Sign image", "Attest SBOM", "Tag the release")]
 check(pnames.index("Push to ECR") < qb < min(plater) and pj[qb].get("if") == "inputs.base_verify", "W16 the push job's boundary runs after its push build, before the manifest check, signing and the tag")
-check(pj[qb]["env"] == {"METADATA": "${{ steps.push.outputs.metadata }}", "VERIFIED": "${{ needs.build.outputs.base_verified }}"}
-      and w["jobs"]["build"]["outputs"].get("base_verified") == "${{ steps.base_verify.outputs.verified }}", "W17 ...on its own build's metadata and the build job's verified set")
+check(pj[qb]["env"] == {"METADATA": "${{ steps.push.outputs.metadata }}", "VERIFIED": "${{ needs.build.outputs.base_verified }}", "REQUIRED": "${{ needs.build.outputs.base_required }}"}
+      and w["jobs"]["build"]["outputs"].get("base_verified") == "${{ steps.base_verify.outputs.verified }}"
+      and w["jobs"]["build"]["outputs"].get("base_required") == "${{ steps.base_verify.outputs.required }}", "W17 ...on its own build's metadata and the build job's verified set")
 bp = [s for s in steps if s.get("id") == "push"][0]["with"]
 check(all("provenance" not in s.get("with", {}) for s in steps + pj if "build-push-action" in str(s.get("uses", ""))), "W18 no build changes its provenance setting: the boundary reads buildx metadata, nothing pushed or attested changes")
 v = names.index("Verify the base images (base_verify)")
