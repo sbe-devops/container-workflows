@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# tests/mutate-base-verify.sh: each check in docker-release's base_verify steps is load-bearing. Every mutant
+# runs on a pristine copy of the workflow, must change it (a no-op is a harness defect, not a kill), must
+# still parse as YAML, and must make tests/base-verify.sh FAIL. Needs perl and python3 with PyYAML.
+# shellcheck disable=SC2016  # each single-quoted string is a perl program; its $ belong to the workflow
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+wf="$here/../.github/workflows/docker-release.yml"
+EXPECTED=29
+killed=0 survived=0 defects=0
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/bvermut.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+mutate() { # mutate <name> <perl -0 program>
+  local m="$tmp/m.yml"
+  cp "$wf" "$m"
+  perl -0pi -e "$2" "$m"
+  if cmp -s "$wf" "$m"; then printf '⚠️  NO-OP     %s\n' "$1"; defects=$((defects + 1)); return; fi
+  if ! python3 -c 'import sys,yaml;yaml.safe_load(open(sys.argv[1]))' "$m" 2>/dev/null; then
+    printf '⚠️  INVALID   %s\n' "$1"; defects=$((defects + 1)); return
+  fi
+  if bash "$here/base-verify.sh" "$m" > "$tmp/out" 2>&1; then
+    printf '🔴 SURVIVED  %s\n' "$1"; survived=$((survived + 1))
+  else
+    printf '✅ killed    %s\n' "$1"; grep -E '^❌ FAIL' "$tmp/out" | head -2 | sed 's/^/              /'
+    killed=$((killed + 1))
+  fi
+}
+
+# The policy
+mutate "B1  the identity is passed as an exact identity"   's/"--certificate-identity-regexp", ident,/"--certificate-identity", ident,/'
+mutate "B2  the identity pattern loses its end anchor"      's/(IDENTITY_REGEXP: .*?\[0-9\]\+)\$\n/$1\n/'
+mutate "B3  the identity pattern loses its start anchor"    's/IDENTITY_REGEXP: \^https/IDENTITY_REGEXP: https/'
+mutate "B4  a dot in the identity is unescaped"             's/docker-release\\\.yml\@refs/docker-release.yml\@refs/'
+mutate "B5  the identity allows any ref"                    's/\@refs\/tags\/v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/\@refs\/.*\$/'
+mutate "B6  another issuer"                                 's/ISSUER: https:\/\/token\.actions\.githubusercontent\.com/ISSUER: https:\/\/accounts.google.com/'
+mutate "B7  the issuer is not passed"                       's/"--certificate-oidc-issuer", issuer,//'
+mutate "B8  the repository is not passed"                   's/\n\s*"--certificate-github-workflow-repository", repo, ref\]/ ref]/'
+mutate "B9  one repository for every image"                 's/"--certificate-github-workflow-repository", repo, ref\]/"--certificate-github-workflow-repository", "sbe-devops\/csi-golang", ref]/'
+mutate "B10 a fourth namespace in the map"                  's/"csi-python": "sbe-devops\/csi-python"\}/"csi-python": "sbe-devops\/csi-python", "csi-node": "sbe-devops\/csi-node"}/'
+mutate "B11 the layout is left to cosign's default"         's/          LAYOUT = \["--new-bundle-format=false", "--experimental-oci11=false"\]/          LAYOUT = []/'
+# The parse
+mutate "P1  an unpinned base is not refused"                's/if not at or not DIGEST\.fullmatch\(digest\):/if False:/'
+mutate "P2  the namespace anywhere in the path"             's/ns = parts\[-2\] if len\(parts\) >= 2 else ""/ns = next((x for x in parts if x in repos), "")/'
+mutate "P3  build_args are ignored"                         's/val = bargs\.get\(name, scope\[name\]\)/val = scope[name]/'
+mutate "P4  an ARG after the first FROM counts as global"   's/if word == "ARG" and not froms:/if word == "ARG":/'
+mutate "P5  an ARG with no value passes as empty"           's/                  if not val:\n                      raise ValueError/                  if False:\n                      raise ValueError/'
+mutate "P6  heredoc bodies are parsed as instructions"      's/for strip_tabs, _q, delim in HEREDOC\.findall\(rest\):/for strip_tabs, _q, delim in []:/'
+mutate "P7  comment lines inside a continuation are kept"   's/if buf and \(not raw\.strip\(\) or re\.match\(r"\\s\*#", raw\)\):/if False:/'
+mutate "P8  stage names are not recorded"                   's/stages\.append\(toks\[2\]\.lower\(\) if len\(toks\) == 3 else f"#\{froms - 1\}"\)/stages.append("#")/'
+mutate "P9  COPY --from a non-stage is skipped"             's/if re\.fullmatch\(r"\[0-9\]\+", ref\) or ref\.lower\(\) in stages:/if "\@" not in ref or ref.lower() in stages:/'
+mutate "P10 COPY --from is never checked"                   's/other\(t\[len\("--from="\):\], where\)/pass/'
+mutate "P11 RUN --mount from= is never checked"             's/if k == "from":\n(\s*)other\(v, where\)/if k == "from":\n$1pass/'
+mutate "P12 # syntax= is allowed"                           's/              if key == "syntax":\n/              if False:\n/'
+mutate "P13 BUILDKIT_SYNTAX is allowed"                     's/if "BUILDKIT_SYNTAX" in bargs:/if False:/'
+mutate "P14 no FROM at all passes"                          's/if not froms:\n/if False:\n/'
+mutate "P15 problems don't fail the job"                    's/              if errors:\n/              if False:\n/'
+# The binary and the wiring
+mutate "C1  any cosign binary is accepted"                  's/\[ "\$got" = "\$want" \] \|\| \{ echo "::error::cosign hashes to \$got, not v3\.1\.4.s \$want"; exit 1; \}\n(\s*cosign version 2>&1 \| grep -E .\^GitVersion:. \|\| true\n\n\s*# The policy is CONSTANT)/true\n$1/'
+mutate "W1  the check runs before the primary ECR login"    's/(      - name: Login to ECR\n        uses: aws-actions\/amazon-ecr-login\@v2\n\n)(.*?)(      - name: Build \(load for testing\)\n)/$2$1$3/s'
+mutate "W2  the build runs before the check"                's/(      # ── base_verify: .*?)(      - name: Build \(load for testing\)\n.*?)(      - name: The tested manifest\n)/$2$1$3/s'
+
+ran=$((killed + survived + defects))
+printf '\nran %s, killed %s, survived %s, harness defects %s\n' "$ran" "$killed" "$survived" "$defects"
+[ "$ran" -eq "$EXPECTED" ] && [ "$survived" -eq 0 ] && [ "$defects" -eq 0 ]

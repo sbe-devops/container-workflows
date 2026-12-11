@@ -136,6 +136,20 @@ on:
         required: false
         type: string
         default: ""
+      base_verify:
+        description: >
+          Opt-in. Before the build, cosign-verify every base image the Dockerfile pulls (each FROM, and
+          each COPY --from / RUN --mount from= that names an image rather than a stage) as an SBE CSI
+          image: pinned by digest, signed keylessly by SBE's docker-release.yml at a release tag
+          (GitHub's OIDC issuer), and built from the CSI repository its registry path names
+          (.../csi-golang/<image> must come from sbe-devops/csi-golang, exactly; likewise csi-amazonlinux
+          and csi-python; nothing else is accepted). Fails closed: an unpinned or unsigned base, a base
+          outside those repositories, an ARG with no value, or a `# syntax=` frontend fails the job before
+          anything is built. Stages and `scratch` are skipped. The base registry's login
+          (base_image_role_arn) must be able to read the signatures, which sit next to each image.
+        required: false
+        type: boolean
+        default: false
     secrets:
       extra_repo_app_private_key:
         description: GitHub App private key for the App identified by extra_repo_app_client_id. Used to mint an installation token in-job for the extra_repo checkout. Not required for public extra_repo.
@@ -299,6 +313,232 @@ jobs:
           [[ "$epoch" =~ ^[0-9]{1,12}$ ]] || { echo "::error::no commit time for the build context ('$epoch')"; exit 1; }
           echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
           echo "SOURCE_DATE_EPOCH: ${epoch} ($(git -C "$CONTEXT" log -1 --format=%H))"
+
+      # ── base_verify: the bases are verified BEFORE anything is built from them ──────────────────────
+      # After both registry logins (cosign reads the signatures with Docker's credentials) and before the
+      # first build, so an unverified base never runs a RUN step. Only here: the push job rebuilds the same
+      # commit with the same build_args, so its bases are these same immutable digests, and its manifest
+      # must equal the tested one anyway. CE-2026-12-11-01 (FB FINDING-548).
+      - name: Install cosign (base_verify)
+        if: inputs.base_verify
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      # The installer verifies what it downloads; this pins the bytes we then run, by our own checksum
+      # (sigstore/cosign v3.1.4 cosign_checksums.txt; verify-signatures.yml pins the same two).
+      - name: cosign is v3.1.4, by checksum (base_verify)
+        if: inputs.base_verify
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) want=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+            x86_64)        want=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
+            *) echo "::error::no pinned cosign checksum for $(uname -m)"; exit 1 ;;
+          esac
+          got="$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::cosign hashes to $got, not v3.1.4's $want"; exit 1; }
+          cosign version 2>&1 | grep -E '^GitVersion:' || true
+
+      # The policy is CONSTANT, here in env, never an input: a caller chooses only whether to verify.
+      #  - The identity is SBE's docker-release.yml at a release tag (vX.Y.Z), anchored at both ends, dots
+      #    escaped. A branch ref, another workflow, another org, or a tag with a suffix doesn't match.
+      #  - The repository is the certificate's GitHub Workflow Repository extension (1.3.6.1.4.1.57264.1.5:
+      #    the CALLER of the reusable workflow), compared EXACTLY by cosign. Every CSI image is signed by the
+      #    same docker-release identity, so the identity alone says nothing about which repository built it.
+      #    The expected repository is derived per image from its registry path: the path segment right
+      #    before the image name (…/csi-golang/golang1-26 → sbe-devops/csi-golang). That holds through a
+      #    pull-through-cache prefix (…/<prefix>/csi-golang/golang1-26). Namespaces not in the map fail.
+      - name: Verify the base images (base_verify)
+        if: inputs.base_verify
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+          IDENTITY_REGEXP: ^https://github\.com/sbe-devops/container-workflows/\.github/workflows/docker-release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+          ISSUER: https://token.actions.githubusercontent.com
+          REPOSITORIES: '{"csi-amazonlinux": "sbe-devops/csi-amazonlinux", "csi-golang": "sbe-devops/csi-golang", "csi-python": "sbe-devops/csi-python"}'
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, shlex, subprocess, sys
+          errors = []
+          def err(m):
+              errors.append(m); print(f"::error title=base_verify::{m}")
+          def done():
+              if errors:
+                  print(f"::error title=base_verify::{len(errors)} problem(s): nothing was built"); sys.exit(1)
+          ident, issuer = os.environ["IDENTITY_REGEXP"], os.environ["ISSUER"]
+          repos = json.loads(os.environ["REPOSITORIES"])
+          if not ident or not issuer or not isinstance(repos, dict) or not repos:
+              err("the verification policy is empty"); done()
+          path = os.environ["DOCKERFILE"]
+          try:
+              lines = open(path, encoding="utf-8").read().split("\n")
+          except OSError as e:
+              err(f"cannot read the Dockerfile '{path}': {e.strerror}"); done()
+
+          # build_args, as build-push-action passes them: one KEY=VALUE per line.
+          bargs = {}
+          for l in os.environ.get("BUILD_ARGS", "").split("\n"):
+              if not l.strip():
+                  continue
+              k, eq, v = l.strip().partition("=")
+              if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                  err(f"build_args line is not KEY=VALUE: '{l.strip()[:80]}'"); continue
+              bargs[k] = v
+          # BUILDKIT_SYNTAX swaps BuildKit's built-in Dockerfile frontend for an image, like `# syntax=`.
+          if "BUILDKIT_SYNTAX" in bargs:
+              err("build_args sets BUILDKIT_SYNTAX: that pulls a frontend image no one verifies")
+
+          # Parser directives: only at the very top, before any blank line, comment or instruction.
+          escape, n = "\\", 0
+          while n < len(lines):
+              m = re.fullmatch(r"\s*#\s*([A-Za-z]+)\s*=\s*(.*?)\s*", lines[n])
+              if not m:
+                  break
+              key = m.group(1).lower()
+              if key == "syntax":
+                  err(f"{path}:{n + 1}: `# syntax={m.group(2)}` pulls a frontend image no one verifies; remove it (BuildKit's built-in frontend is used)")
+              elif key == "escape":
+                  if m.group(2) not in ("\\", "`"):
+                      err(f"{path}:{n + 1}: unknown escape '{m.group(2)}'")
+                  escape = m.group(2)
+              n += 1
+
+          # Logical instructions: continuations joined, comment lines inside them dropped, heredoc bodies skipped.
+          HEREDOC = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+          instrs = []
+          while n < len(lines):
+              start, buf = n + 1, ""
+              while n < len(lines):
+                  raw = lines[n]; n += 1
+                  if buf and (not raw.strip() or re.match(r"\s*#", raw)):
+                      continue
+                  s = raw.rstrip()
+                  if s.endswith(escape):
+                      buf += s[:-1] + " "; continue
+                  buf += raw; break
+              text = buf.strip()
+              if not text or text.startswith("#"):
+                  continue
+              word, _, rest = text.partition(" ")
+              word = word.upper()
+              if word in ("RUN", "COPY", "ADD"):
+                  for strip_tabs, _q, delim in HEREDOC.findall(rest):
+                      while True:
+                          if n >= len(lines):
+                              err(f"{path}:{start}: heredoc <<{delim} never ends"); done()
+                          body = lines[n]; n += 1
+                          if (body.lstrip("\t") if strip_tabs else body) == delim:
+                              break
+              instrs.append((start, word, rest.strip()))
+
+          VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}$]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+          def expand(s, where, scope):
+              def sub(m):
+                  name = m.group(1) or m.group(3)
+                  if name in scope:
+                      val = bargs.get(name, scope[name])
+                  else:
+                      val = None
+                  if not val:
+                      val = m.group(2) or ""
+                  if not val:
+                      raise ValueError(f"{where}: ${name} has no value (a global ARG with a default, or build_args)")
+                  return val
+              out = VAR.sub(sub, s)
+              if "$" in out:
+                  raise ValueError(f"{where}: '{s}' uses a substitution base_verify doesn't resolve")
+              return out
+
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          images, stages, froms = {}, [], 0
+          def base(ref, where):
+              """A reference the build pulls as an image: pinned, from a mapped CSI repository."""
+              name, at, digest = ref.partition("@")
+              if not at or not DIGEST.fullmatch(digest):
+                  err(f"{where}: '{ref}' is not pinned by digest (name@sha256:<64 hex>)"); return
+              slash = name.rfind("/")
+              if name.rfind(":") > slash:
+                  name = name[:name.rfind(":")]
+              parts = name.split("/")
+              if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+                  parts = parts[1:]
+              ns = parts[-2] if len(parts) >= 2 else ""
+              if ns not in repos:
+                  err(f"{where}: '{ref}' is not a CSI image: its namespace '{ns}' is not one of {', '.join(sorted(repos))}"); return
+              # Verified as name@digest: a tag beside the digest is ignored by the pull, so by cosign too.
+              images.setdefault(f"{name}@{digest}", (repos[ns], where))
+          def other(ref, where):
+              """--from= of COPY or RUN --mount: an earlier stage (name or index), or an image."""
+              if re.fullmatch(r"[0-9]+", ref) or ref.lower() in stages:
+                  return
+              if "$" in ref:
+                  err(f"{where}: '{ref}' uses a variable; base_verify can't tell a stage from an image"); return
+              base(ref, where)
+
+          gargs = {}
+          for ln, word, rest in instrs:
+              where = f"{path}:{ln}"
+              if word == "ARG" and not froms:
+                  try:
+                      toks = shlex.split(rest)
+                  except ValueError:
+                      err(f"{where}: cannot parse ARG"); continue
+                  for t in toks:
+                      k, eq, v = t.partition("=")
+                      gargs[k] = v if eq else ""
+              elif word == "FROM":
+                  froms += 1
+                  toks = rest.split()
+                  while toks and toks[0].startswith("--"):
+                      toks.pop(0)
+                  if len(toks) not in (1, 3) or (len(toks) == 3 and toks[1].upper() != "AS"):
+                      err(f"{where}: cannot parse FROM {rest}"); continue
+                  try:
+                      ref = expand(toks[0], where, gargs)
+                  except ValueError as e:
+                      err(str(e)); ref = None
+                  if ref is not None and ref.lower() not in stages and ref != "scratch":
+                      base(ref, where)
+                  stages.append(toks[2].lower() if len(toks) == 3 else f"#{froms - 1}")
+              elif word == "COPY":
+                  for t in rest.split():
+                      if not t.startswith("--"):
+                          break
+                      if t.startswith("--from="):
+                          other(t[len("--from="):], where)
+              elif word == "RUN":
+                  for t in rest.split():
+                      if not t.startswith("--"):
+                          break
+                      if t.startswith("--mount="):
+                          for kv in t[len("--mount="):].split(","):
+                              k, _, v = kv.partition("=")
+                              if k == "from":
+                                  other(v, where)
+          if not froms:
+              err(f"{path}: no FROM instruction found")
+          done()
+          if not images:
+              print("no base image to verify: every stage is FROM scratch or an earlier stage"); sys.exit(0)
+
+          # SBE's images are signed by cosign v2 (security-actions sign), in the LEGACY `.sig` tag layout;
+          # cosign v3.1.4 must be told to read it (the same flags as verify-signatures.yml).
+          LAYOUT = ["--new-bundle-format=false", "--experimental-oci11=false"]
+          for ref, (repo, where) in images.items():
+              p = subprocess.run(["cosign", "verify"] + LAYOUT + [
+                  "--certificate-identity-regexp", ident, "--certificate-oidc-issuer", issuer,
+                  "--certificate-github-workflow-repository", repo, ref],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              if p.returncode != 0:
+                  why = (p.stderr.strip().splitlines() or [""])[-1][:300]
+                  err(f"{where}: {ref} is not signed by SBE's docker-release for {repo}: {why}")
+              else:
+                  print(f"✓ {where}: {ref} signed by SBE's docker-release at a release tag, built from {repo}")
+          done()
+          print(f"✓ all {len(images)} base image(s) verified")
+          PY
 
       - name: Build (load for testing)
         id: build
