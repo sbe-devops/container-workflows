@@ -58,10 +58,18 @@ assert len(m)==1, m; print(m[0])')" || { echo "no arm64 manifest in $src"; exit 
 BASE_REPO="$REG/sbe-prd/csi-golang/golang1-26"
 docker buildx imagetools create --tag "$BASE_REPO:bk" "${src%@*}@$child" >/dev/null || exit 2
 BASE="$BASE_REPO@$child"
-# INFRA's 🟡 on #39: CSI consumers pin the multi-arch INDEX digest (the signed one), not the arm64 child. The same
-# image copied whole, index and all, under the CSI path: its digest is the index's.
-docker buildx imagetools create --tag "$BASE_REPO:idx" "$src" >/dev/null || exit 2
-BASE_IDX="$BASE_REPO@${src##*@}"
+# INFRA's 🟡 on #39: CSI consumers pin the multi-arch INDEX digest (the signed one), not the arm64 child. A real
+# two-platform index, built HERE from the arm64 child above and a tiny linux/amd64 image built locally, so nothing
+# more is fetched upstream (copying the whole upstream index fetched every platform, and public ECR rate-limited the
+# runner: CI on #40, `toomanyrequests`). BuildKit on this arm64 runner resolves the index to the arm64 child.
+actx="$tmp/amd64ctx"; mkdir -p "$actx"; echo amd64 > "$actx/p"; printf 'FROM scratch\nCOPY p /p\n' > "$actx/Dockerfile"
+docker buildx build "${builder[@]}" --platform linux/amd64 --provenance=false -q \
+  --output "type=image,name=$BASE_REPO:amd64,push=true" "$actx" >/dev/null || exit 2
+amd="$(docker buildx imagetools inspect --raw "$BASE_REPO:amd64" | python3 -c 'import hashlib,sys; print("sha256:" + hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+docker buildx imagetools create --tag "$BASE_REPO:idx" "$BASE_REPO@$child" "$BASE_REPO@$amd" >/dev/null || exit 2
+idx="$(docker buildx imagetools inspect --raw "$BASE_REPO:idx" | python3 -c 'import hashlib,sys,json; b=sys.stdin.buffer.read(); m=json.loads(b); assert len(m["manifests"]) == 2, m; print("sha256:" + hashlib.sha256(b).hexdigest())')" || exit 2
+BASE_IDX="$BASE_REPO@$idx"
+echo "index $BASE_IDX (linux/arm64 $child, linux/amd64 $amd)"
 ctx="$tmp/evilctx"; mkdir -p "$ctx"; echo UNVERIFIED-IMAGE-CONTENT > "$ctx/marker"
 printf 'FROM scratch\nCOPY marker /marker\n' > "$ctx/Dockerfile"
 docker buildx build "${builder[@]}" --platform linux/arm64 --provenance=false -q \
