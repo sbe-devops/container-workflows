@@ -227,6 +227,55 @@ mkdir -p "$tmp/case"
 if ! (cd "$tmp/case" && PATH="$tmp/bin:$PATH" COSIGN_LOG=/dev/null SIGDB="$tmp/db.good" DOCKERFILE=Nope BUILD_ARGS="" IDENTITY_REGEXP="$P_IDENT" ISSUER="$P_ISSUER" REPOSITORIES="$P_REPOS" bash "$tmp/verify.sh") > "$tmp/o24" 2>&1 \
    && grep -qF "cannot read the Dockerfile 'Nope'" "$tmp/o24"; then ok "F24 a missing Dockerfile fails, by name"; else bad "F24" "$(cat "$tmp/o24")"; fi
 run_case "F27 the namespace is the segment BEFORE the image, not anywhere in the path" 1 "its namespace 'extra'" "FROM $HOST/csi-golang/extra/golang1-26@$(d 1)"
+echo "── PROOF's 🔁 on 437d8f3: shapes BuildKit reads differently, now refused ──"
+run_case "F28 RUN --mount with an upper-case FROM= key (PROOF P1)" 1 "'proofevil:1' is not pinned by digest" "FROM $GO AS b
+RUN --mount=type=bind,FROM=proofevil:1,target=/x cat /x/marker"
+run_case "F29 a mixed-case From= key" 1 "is not a CSI image" "FROM $GO
+RUN --mount=type=bind,From=golang@$(d 9),target=/x true"
+run_case "F30 a quoted \"<<EOF\" is not a heredoc (PROOF P3)" 1 "a \`<<\` that base_verify can't place" "FROM $GO AS b
+RUN echo \"<<EOF\"
+FROM proofevil:1 AS e
+FROM b
+COPY --from=e /marker /m
+RUN true \\
+EOF"
+[ "$(calls)" = 0 ] && ok "F30 it stopped before verifying anything" || bad "F30 calls" "$(calls)"
+run_case "F31 a mid-word x<<EOF is not a heredoc (PROOF P4)" 1 "can't place" "FROM $GO AS b
+RUN echo x<<EOF
+FROM proofevil:1 AS e
+EOF"
+run_case "F32 a heredoc word beside other quoting" 1 "can't place" "FROM $GO
+RUN cat <<EOF > \"/a b\"
+FROM proofevil:1
+EOF"
+run_case "F33 << on an instruction that takes no heredoc (ENV)" 1 "can't place" "FROM $GO
+ENV X=<<EOF"
+run_case "F34 a quoted --mount" 1 "is quoted or has no value" "FROM $GO
+RUN --mount=\"type=bind,from=proofevil:1,target=/x\" true"
+run_case "F35 COPY --FROM= in upper case is still checked" 1 "'proofevil:1' is not pinned" "FROM $GO
+COPY --FROM=proofevil:1 /m /m"
+run_case "F36 a --from with no value" 1 "is quoted or has no value" "FROM $GO
+COPY --from /m /m"
+run_case "F37 a ref that would read as a cosign flag (PROOF nit)" 1 "doesn't start with a letter or digit" "ARG B=--output-file=/x/csi-golang/y@$(d 1)
+FROM \${B}"
+run_case "F38 a heredoc-shaped word on LABEL is not a heredoc" 1 "can't place" "FROM $GO
+LABEL <<EOF
+FROM proofevil:1
+EOF"
+run_case "P13 accepted heredocs: <<\"EOF\", <<-EOF with tabs, cat <<EOF >/x, two on one line" 0 "✓ all 1 base image(s) verified" "FROM $GO
+RUN <<\"EOF\"
+FROM docker.io/library/alpine:3
+EOF
+RUN cat <<-EOF >/etc/x
+	FROM evil
+	EOF
+COPY <<A <<B /dst/
+FROM a
+A
+FROM b
+B"
+run_case "P14 a --mount with no from= (cache) needs nothing" 0 "✓ all 1 base image(s) verified" "FROM $GO
+RUN --mount=type=cache,target=/root/.cache --network=none true"
 run_case "F25 a malformed build_args line" 1 "is not KEY=VALUE" "FROM $GO" "just-a-word"
 run_case "F26 a crashed parse is not a pass (FROM with junk)" 1 "cannot parse FROM" "FROM $GO junk"
 

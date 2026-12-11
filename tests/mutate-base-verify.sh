@@ -6,7 +6,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wf="$here/../.github/workflows/docker-release.yml"
-EXPECTED=29
+EXPECTED=37
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/bvermut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -45,12 +45,21 @@ mutate "P2  the namespace anywhere in the path"             's/ns = parts\[-2\] 
 mutate "P3  build_args are ignored"                         's/val = bargs\.get\(name, scope\[name\]\)/val = scope[name]/'
 mutate "P4  an ARG after the first FROM counts as global"   's/if word == "ARG" and not froms:/if word == "ARG":/'
 mutate "P5  an ARG with no value passes as empty"           's/                  if not val:\n                      raise ValueError/                  if False:\n                      raise ValueError/'
-mutate "P6  heredoc bodies are parsed as instructions"      's/for strip_tabs, _q, delim in HEREDOC\.findall\(rest\):/for strip_tabs, _q, delim in []:/'
+mutate "P6  heredoc bodies are parsed as instructions"      's/for strip_tabs, delim in heredocs\(word, rest, f"\{path\}:\{start\}"\):/for strip_tabs, delim in []:/'
 mutate "P7  comment lines inside a continuation are kept"   's/if buf and \(not raw\.strip\(\) or re\.match\(r"\\s\*#", raw\)\):/if False:/'
 mutate "P8  stage names are not recorded"                   's/stages\.append\(toks\[2\]\.lower\(\) if len\(toks\) == 3 else f"#\{froms - 1\}"\)/stages.append("#")/'
 mutate "P9  COPY --from a non-stage is skipped"             's/if re\.fullmatch\(r"\[0-9\]\+", ref\) or ref\.lower\(\) in stages:/if "\@" not in ref or ref.lower() in stages:/'
-mutate "P10 COPY --from is never checked"                   's/other\(t\[len\("--from="\):\], where\)/pass/'
-mutate "P11 RUN --mount from= is never checked"             's/if k == "from":\n(\s*)other\(v, where\)/if k == "from":\n$1pass/'
+mutate "P10 COPY --from is never checked"                   's/if flag == "--from":\n(\s*)other\(val, where\)/if flag == "--from":\n$1pass/'
+mutate "P11 RUN --mount from= is never checked"             's/if k\.strip\(\)\.lower\(\) == "from":\n(\s*)other\(v, where\)/if k.strip().lower() == "from":\n$1pass/'
+# PROOF's 🔁 on 437d8f3: read only what BuildKit reads the same way, refuse the rest
+mutate "H1  a heredoc on any instruction"                   's/if m and word in \("RUN", "COPY", "ADD"\):/if m:/'
+mutate "H2  a << inside quotes or mid-word is ignored"      's/if "<<" in left or \(found and QUOTING\.search\(left\)\):/if found and QUOTING.search(left):/'
+mutate "H3  quoting beside a heredoc word is allowed"       's/if "<<" in left or \(found and QUOTING\.search\(left\)\):/if "<<" in left:/'
+mutate "K1  --mount keys compared case-sensitively"         's/if k\.strip\(\)\.lower\(\) == "from":/if k.strip() == "from":/'
+mutate "K2  flag names compared case-sensitively"           's/                      flag = flag\.lower\(\)\n/                      flag = flag\n/'
+mutate "K3  a quoted --from or --mount is read anyway"      's/if not eq or not val or QUOTING\.search\(val\):/if not eq or not val:/'
+mutate "K4  a valueless --from or --mount is read anyway"   's/if not eq or not val or QUOTING\.search\(val\):/if QUOTING.search(val):/'
+mutate "D1  a ref may start with a dash"                    's/if not re\.match\(r"\[A-Za-z0-9\]", ref\):/if False:/'
 mutate "P12 # syntax= is allowed"                           's/              if key == "syntax":\n/              if False:\n/'
 mutate "P13 BUILDKIT_SYNTAX is allowed"                     's/if "BUILDKIT_SYNTAX" in bargs:/if False:/'
 mutate "P14 no FROM at all passes"                          's/if not froms:\n/if False:\n/'

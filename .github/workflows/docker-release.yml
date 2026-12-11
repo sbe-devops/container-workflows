@@ -406,7 +406,26 @@ jobs:
               n += 1
 
           # Logical instructions: continuations joined, comment lines inside them dropped, heredoc bodies skipped.
-          HEREDOC = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+          # Only the shapes this walker reads EXACTLY as BuildKit does are accepted; anything else fails the job,
+          # never a guess (PROOF on #39: a guessed heredoc hid a FROM; a guessed --mount key hid an image).
+          QUOTING = re.compile(r"[\"'`\\]")
+          HEREDOC_WORD = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+          def heredocs(word, rest, where):
+              """BuildKit takes a heredoc only on RUN, COPY or ADD, and only from a whole word that STARTS with <<.
+              Accepted: such words (<<EOF, <<-EOF, <<"EOF", <<'EOF') on a line with no other quoting, where a
+              whitespace split IS BuildKit's word split. Any other << stops the job: its body lines are unknown."""
+              found, other = [], []
+              for tok in rest.split():
+                  m = HEREDOC_WORD.fullmatch(tok)
+                  if m and word in ("RUN", "COPY", "ADD"):
+                      found.append((m.group(1), m.group(3)))
+                  else:
+                      other.append(tok)
+              left = " ".join(other)
+              if "<<" in left or (found and QUOTING.search(left)):
+                  err(f"{where}: a `<<` that base_verify can't place (inside quotes, mid-word, beside other quoting, or not on RUN/COPY/ADD); write a heredoc as its own word (<<EOF, <<\"EOF\") on a line with no other quoting")
+                  done()
+              return found
           instrs = []
           while n < len(lines):
               start, buf = n + 1, ""
@@ -423,8 +442,8 @@ jobs:
                   continue
               word, _, rest = text.partition(" ")
               word = word.upper()
-              if word in ("RUN", "COPY", "ADD"):
-                  for strip_tabs, _q, delim in HEREDOC.findall(rest):
+              if "<<" in rest:
+                  for strip_tabs, delim in heredocs(word, rest, f"{path}:{start}"):
                       while True:
                           if n >= len(lines):
                               err(f"{path}:{start}: heredoc <<{delim} never ends"); done()
@@ -455,6 +474,8 @@ jobs:
           images, stages, froms = {}, [], 0
           def base(ref, where):
               """A reference the build pulls as an image: pinned, from a mapped CSI repository."""
+              if not re.match(r"[A-Za-z0-9]", ref):
+                  err(f"{where}: '{ref}' doesn't start with a letter or digit"); return
               name, at, digest = ref.partition("@")
               if not at or not DIGEST.fullmatch(digest):
                   err(f"{where}: '{ref}' is not pinned by digest (name@sha256:<64 hex>)"); return
@@ -502,20 +523,24 @@ jobs:
                   if ref is not None and ref.lower() not in stages and ref != "scratch":
                       base(ref, where)
                   stages.append(toks[2].lower() if len(toks) == 3 else f"#{froms - 1}")
-              elif word == "COPY":
+              elif word in ("COPY", "RUN"):
+                  # Flags come first. Their names and --mount's keys are compared case-insensitively (BuildKit
+                  # lower-cases mount keys: FROM= mounts an image); a quoted or valueless --from/--mount fails.
                   for t in rest.split():
                       if not t.startswith("--"):
                           break
-                      if t.startswith("--from="):
-                          other(t[len("--from="):], where)
-              elif word == "RUN":
-                  for t in rest.split():
-                      if not t.startswith("--"):
-                          break
-                      if t.startswith("--mount="):
-                          for kv in t[len("--mount="):].split(","):
+                      flag, eq, val = t.partition("=")
+                      flag = flag.lower()
+                      if (word, flag) not in (("COPY", "--from"), ("RUN", "--mount")):
+                          continue
+                      if not eq or not val or QUOTING.search(val):
+                          err(f"{where}: '{t[:100]}' is quoted or has no value; base_verify reads only a plain {flag}=…"); continue
+                      if flag == "--from":
+                          other(val, where)
+                      else:
+                          for kv in val.split(","):
                               k, _, v = kv.partition("=")
-                              if k == "from":
+                              if k.strip().lower() == "from":
                                   other(v, where)
           if not froms:
               err(f"{path}: no FROM instruction found")

@@ -437,6 +437,32 @@ jobs:
       - name: tests/mutate-base-verify.sh
         run: bash tests/mutate-base-verify.sh
 
+  # PROOF's 🔁 on #39: the walker against REAL BuildKit. Each fixture either is refused, or every image in the
+  # build's own provenance (mode=max) was sent to cosign; the evil fixtures must really pull an unverified image.
+  base-verify-buildkit:
+    name: base_verify against real BuildKit (provenance, local registry)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      registry:
+        image: public.ecr.aws/docker/library/registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c # 3
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+      - name: tests/base-verify-buildkit.sh
+        env:
+          REGISTRY: localhost:5000
+        run: bash tests/base-verify-buildkit.sh
+
   # docker-release's base_verify step against REAL cosign and a REAL keyless signature, in a local registry under
   # a CSI-shaped path. id-token is for keyless signing only (Fulcio + the public Rekor log); no cloud role trusts
   # it, so a real CSI base is measured after the release, in a csi-* PR build (tests/base-verify-canary.sh).
@@ -504,7 +530,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, mirror-origin, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64, child-sign-guard, base-verify, base-verify-canary]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, mirror-origin, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64, child-sign-guard, base-verify, base-verify-canary, base-verify-buildkit]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:
