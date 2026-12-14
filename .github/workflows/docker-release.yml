@@ -136,6 +136,22 @@ on:
         required: false
         type: string
         default: ""
+      base_verify:
+        description: >
+          Opt-in. Before the build, cosign-verify every base image the Dockerfile pulls (each FROM, and
+          each COPY --from / RUN --mount from= that names an image rather than a stage) as an SBE CSI
+          image: pinned by digest, signed keylessly by SBE's docker-release.yml at a release tag
+          (GitHub's OIDC issuer), and built from the CSI repository its registry path names
+          (.../csi-golang/<image> must come from sbe-devops/csi-golang, exactly; likewise csi-amazonlinux
+          and csi-python; nothing else is accepted). Fails closed: an unpinned or unsigned base, a base
+          outside those repositories, an ARG with no value, or a `# syntax=` frontend fails the job before
+          anything is built. Stages and `scratch` are skipped. The base registry's login
+          (base_image_role_arn) must be able to read the signatures, which sit next to each image.
+          THE BOUNDARY is after each build: every image in BuildKit's own provenance of that build must
+          be a digest verified here, or the job fails before anything is signed, tagged or released.
+        required: false
+        type: boolean
+        default: false
     secrets:
       extra_repo_app_private_key:
         description: GitHub App private key for the App identified by extra_repo_app_client_id. Used to mint an installation token in-job for the extra_repo checkout. Not required for public extra_repo.
@@ -149,6 +165,14 @@ on:
           The pushed image's digest (sha256:...), the same one signed and attested. Empty when
           push is false. Consumers that run an image by digest (never by tag) read it here.
         value: ${{ jobs.build.outputs.image_digest || jobs.push.outputs.image_digest }}
+      image_digest_arm64:
+        description: >
+          The digest of the pushed linux/arm64 image MANIFEST (sha256:...): the single-architecture
+          image inside image_digest's index, the one that was tested, scanned and verified. Empty
+          when push is false. Use it where a runtime refuses an image index (AWS Lambda). It is
+          signed and SBOM-attested in its own right, by the same identity as image_digest, so a deploy
+          gate verifies this digest, the one that runs.
+        value: ${{ jobs.build.outputs.image_digest_arm64 || jobs.push.outputs.image_digest_arm64 }}
 
 env:
   TEST_IMAGE: test-image:${{ inputs.image_tag }}
@@ -170,9 +194,12 @@ jobs:
     outputs:
       image_tag: ${{ steps.final_tag.outputs.image_tag }}
       image_digest: ${{ steps.push.outputs.digest }}
-      tested_manifest: ${{ fromJSON(steps.build.outputs.metadata)['containerimage.digest'] }}
+      image_digest_arm64: ${{ steps.pushed_manifest.outputs.manifest }}
+      tested_manifest: ${{ steps.tested.outputs.manifest }}
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
+      base_verified: ${{ steps.base_verify.outputs.verified }}
+      base_required: ${{ steps.base_verify.outputs.required }}
     steps:
       # 🔴 CALLER INPUTS ARE DATA. Every value reaches a script through env: and is quoted,
       # never pasted into run: with an expression (tests/no-expr-in-run.py fails the build if
@@ -198,12 +225,12 @@ jobs:
           echo "✓ image_tag $IMAGE_TAG, repository $ECR_REPOSITORY_URL"
 
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@v6
 
       - name: Mint extra_repo token
         if: inputs.extra_repo != '' && inputs.extra_repo_app_client_id != ''
         id: extra_repo_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ inputs.extra_repo_app_client_id }}
           private-key: ${{ secrets.extra_repo_app_private_key }}
@@ -211,7 +238,7 @@ jobs:
 
       - name: Checkout extra repo
         if: inputs.extra_repo != ''
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@v6
         with:
           repository: ${{ inputs.extra_repo }}
           ref: ${{ inputs.extra_repo_ref }}
@@ -220,26 +247,26 @@ jobs:
 
       - name: Configure AWS credentials (base image registry)
         if: inputs.base_image_role_arn != ''
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ inputs.base_image_role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
       - name: Login to base image ECR
         if: inputs.base_image_role_arn != ''
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ inputs.role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
       - name: Login to ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        uses: docker/setup-buildx-action@v4
 
       # ── `pull` IS BELT-AND-BRACES HERE. IT IS NOT FIXING A DEFECT. ────────────────
       #
@@ -266,20 +293,424 @@ jobs:
       # WOULD matter on the `docker` driver with a warm daemon (a self-hosted runner). The
       # input exists so a caller wanting a frozen, bit-reproducible base can turn it off.
       # It does NOT disable the layer cache — it re-resolves FROM refs only.
+      # Each image gets its own build cache (v0.13.2). The mcp-gateway v0.1.0 release ran two docker-release
+      # calls at once (the gateway and its bridge) on the default scope: each overwrote the other's cache,
+      # the push build missed it, and the pushed image differed from the tested one. The scope is a hash of
+      # the repository, Dockerfile and context, so no caller-typed text reaches the cache flags.
+      #
+      # And every build is REPRODUCIBLE without the cache (v0.13.2, TOOLING's measurement, re-measured here):
+      # a cache miss re-runs steps, and new file mtimes and a new config `created` give a new manifest even
+      # for identical bytes. SOURCE_DATE_EPOCH (the checked-out commit's time, the same in both jobs) plus
+      # `rewrite-timestamp=true` on every image output makes two COLD builds give one manifest.
+      - name: Cache scope and build epoch
+        id: cache
+        env:
+          REPO_URL: ${{ inputs.ecr_repository_url }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.build_context }}
+        run: |
+          set -euo pipefail
+          h="$(printf '%s\n%s\n%s\n' "$REPO_URL" "$DOCKERFILE" "$CONTEXT" | sha256sum | cut -c1-16)"
+          echo "scope=docker-release-${h}" >> "$GITHUB_OUTPUT"
+          echo "build cache scope: docker-release-${h}"
+          epoch="$(git -C "$CONTEXT" log -1 --format=%ct)"
+          [[ "$epoch" =~ ^[0-9]{1,12}$ ]] || { echo "::error::no commit time for the build context ('$epoch')"; exit 1; }
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH: ${epoch} ($(git -C "$CONTEXT" log -1 --format=%H))"
+
+      # ── base_verify: the bases are verified BEFORE anything is built from them ──────────────────────
+      # After both registry logins (cosign reads the signatures with Docker's credentials) and before the
+      # first build, so an unverified base never runs a RUN step. Only here: the push job rebuilds the same
+      # commit with the same build_args, so its bases are these same immutable digests, and its manifest
+      # must equal the tested one anyway. CE-2026-12-11-01 (FB FINDING-548).
+      - name: Install cosign (base_verify)
+        if: inputs.base_verify
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      # The installer verifies what it downloads; this pins the bytes we then run, by our own checksum
+      # (sigstore/cosign v3.1.4 cosign_checksums.txt; verify-signatures.yml pins the same two).
+      - name: cosign is v3.1.4, by checksum (base_verify)
+        if: inputs.base_verify
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) want=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+            x86_64)        want=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
+            *) echo "::error::no pinned cosign checksum for $(uname -m)"; exit 1 ;;
+          esac
+          got="$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)"
+          [ "$got" = "$want" ] || { echo "::error::cosign hashes to $got, not v3.1.4's $want"; exit 1; }
+          cosign version 2>&1 | grep -E '^GitVersion:' || true
+
+      # The policy is CONSTANT, here in env, never an input: a caller chooses only whether to verify.
+      #  - The identity is SBE's docker-release.yml at a release tag (vX.Y.Z), anchored at both ends, dots
+      #    escaped. A branch ref, another workflow, another org, or a tag with a suffix doesn't match.
+      #  - The repository is the certificate's GitHub Workflow Repository extension (1.3.6.1.4.1.57264.1.5:
+      #    the CALLER of the reusable workflow), compared EXACTLY by cosign. Every CSI image is signed by the
+      #    same docker-release identity, so the identity alone says nothing about which repository built it.
+      #    The expected repository is derived per image from its registry path: the path segment right
+      #    before the image name (…/csi-golang/golang1-26 → sbe-devops/csi-golang). That holds through a
+      #    pull-through-cache prefix (…/<prefix>/csi-golang/golang1-26). Namespaces not in the map fail.
+      - name: Verify the base images (base_verify)
+        id: base_verify
+        if: inputs.base_verify
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+          IDENTITY_REGEXP: ^https://github\.com/sbe-devops/container-workflows/\.github/workflows/docker-release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+          ISSUER: https://token.actions.githubusercontent.com
+          REPOSITORIES: '{"csi-amazonlinux": "sbe-devops/csi-amazonlinux", "csi-golang": "sbe-devops/csi-golang", "csi-python": "sbe-devops/csi-python"}'
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, shlex, subprocess, sys
+          errors = []
+          def err(m):
+              errors.append(m); print(f"::error title=base_verify::{m}")
+          def done():
+              if errors:
+                  print(f"::error title=base_verify::{len(errors)} problem(s): nothing was built"); sys.exit(1)
+          ident, issuer = os.environ["IDENTITY_REGEXP"], os.environ["ISSUER"]
+          repos = json.loads(os.environ["REPOSITORIES"])
+          if not ident or not issuer or not isinstance(repos, dict) or not repos:
+              err("the verification policy is empty"); done()
+          path = os.environ["DOCKERFILE"]
+          try:
+              lines = open(path, encoding="utf-8").read().split("\n")
+          except OSError as e:
+              err(f"cannot read the Dockerfile '{path}': {e.strerror}"); done()
+
+          # build_args, as build-push-action passes them: one KEY=VALUE per line.
+          bargs = {}
+          for l in os.environ.get("BUILD_ARGS", "").split("\n"):
+              if not l.strip():
+                  continue
+              k, eq, v = l.strip().partition("=")
+              if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                  err(f"build_args line is not KEY=VALUE: '{l.strip()[:80]}'"); continue
+              bargs[k] = v
+          # BUILDKIT_SYNTAX swaps BuildKit's built-in Dockerfile frontend for an image, like `# syntax=`.
+          if "BUILDKIT_SYNTAX" in bargs:
+              err("build_args sets BUILDKIT_SYNTAX: that pulls a frontend image no one verifies")
+
+          # Parser directives: only at the very top, before any blank line, comment or instruction.
+          escape, n = "\\", 0
+          while n < len(lines):
+              m = re.fullmatch(r"\s*#\s*([A-Za-z]+)\s*=\s*(.*?)\s*", lines[n])
+              if not m:
+                  break
+              key = m.group(1).lower()
+              if key == "syntax":
+                  err(f"{path}:{n + 1}: `# syntax={m.group(2)}` pulls a frontend image no one verifies; remove it (BuildKit's built-in frontend is used)")
+              elif key == "escape":
+                  if m.group(2) not in ("\\", "`"):
+                      err(f"{path}:{n + 1}: unknown escape '{m.group(2)}'")
+                  escape = m.group(2)
+              n += 1
+
+          # Logical instructions: continuations joined, comment lines inside them dropped, heredoc bodies skipped.
+          # Only the shapes this walker reads EXACTLY as BuildKit does are accepted; anything else fails the job,
+          # never a guess (PROOF on #39: a guessed heredoc hid a FROM; a guessed --mount key hid an image).
+          INSTRUCTIONS = {"ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "HEALTHCHECK", "LABEL",
+                          "MAINTAINER", "ONBUILD", "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR"}
+          QUOTING = re.compile(r"[\"'`\\]")
+          HEREDOC_WORD = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+          def heredocs(word, rest, where):
+              """BuildKit takes a heredoc only on RUN, COPY or ADD, and only from a whole word that STARTS with <<.
+              Accepted: such words (<<EOF, <<-EOF, <<"EOF", <<'EOF') on a line with no other quoting, where a
+              whitespace split IS BuildKit's word split. Any other << stops the job: its body lines are unknown."""
+              found, other = [], []
+              for tok in rest.split():
+                  m = HEREDOC_WORD.fullmatch(tok)
+                  if m and word in ("RUN", "COPY", "ADD"):
+                      found.append((m.group(1), m.group(3)))
+                  else:
+                      other.append(tok)
+              left = " ".join(other)
+              if "<<" in left or (found and QUOTING.search(left)):
+                  err(f"{where}: a `<<` that base_verify can't place (inside quotes, mid-word, beside other quoting, or not on RUN/COPY/ADD); write a heredoc as its own word (<<EOF, <<\"EOF\") on a line with no other quoting")
+                  done()
+              return found
+          instrs = []
+          while n < len(lines):
+              start, buf = n + 1, ""
+              while n < len(lines):
+                  raw = lines[n]; n += 1
+                  if buf and (not raw.strip() or re.match(r"\s*#", raw)):
+                      continue
+                  s = raw.rstrip()
+                  if s.endswith(escape):
+                      buf += s[:-1] + " "; continue
+                  buf += raw; break
+              text = buf.strip()
+              if not text or text.startswith("#"):
+                  continue
+              # The instruction word ends at ANY whitespace, as in BuildKit (PROOF on 61afe44: `FROM<TAB>img` was
+              # one unknown word, so the line was skipped). A word that isn't an instruction fails: BuildKit
+              # refuses it too, so refusing costs nothing, and no misread line can ever be skipped silently.
+              word, rest = re.match(r"(\S+)\s*(.*)", text, re.S).groups()
+              word = word.upper()
+              if word not in INSTRUCTIONS:
+                  err(f"{path}:{start}: '{word[:40]}' is not a Dockerfile instruction base_verify knows"); continue
+              if "<<" in rest:
+                  for strip_tabs, delim in heredocs(word, rest, f"{path}:{start}"):
+                      while True:
+                          if n >= len(lines):
+                              err(f"{path}:{start}: heredoc <<{delim} never ends"); done()
+                          body = lines[n]; n += 1
+                          if (body.lstrip("\t") if strip_tabs else body) == delim:
+                              break
+              instrs.append((start, word, rest.strip()))
+
+          VAR = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}$]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+          def expand(s, where, scope):
+              def sub(m):
+                  name = m.group(1) or m.group(3)
+                  if name in scope:
+                      val = bargs.get(name, scope[name])
+                  else:
+                      val = None
+                  if not val:
+                      val = m.group(2) or ""
+                  if not val:
+                      raise ValueError(f"{where}: ${name} has no value (a global ARG with a default, or build_args)")
+                  return val
+              out = VAR.sub(sub, s)
+              if "$" in out:
+                  raise ValueError(f"{where}: '{s}' uses a substitution base_verify doesn't resolve")
+              return out
+
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          images, stages, froms = {}, [], 0
+          # Per stage: the images it pulls and the earlier stages it uses (FROM <stage>, COPY --from, --mount from=).
+          # The bases of the stages the FINAL stage reaches are `required`: BuildKit skips the others (measured: a
+          # base only in an unused stage is never resolved, so it's not in the provenance), and the boundary checks
+          # that every required base IS in the provenance (PROOF's reverse check on #39).
+          stage_imgs, stage_deps = [], []
+          def uses_stage(i):
+              if froms and 0 <= i < froms - 1:
+                  stage_deps[froms - 1].add(i)
+          def base(ref, where):
+              """A reference the build pulls as an image: pinned, from a mapped CSI repository."""
+              if not re.match(r"[A-Za-z0-9]", ref):
+                  err(f"{where}: '{ref}' doesn't start with a letter or digit"); return
+              name, at, digest = ref.partition("@")
+              if not at or not DIGEST.fullmatch(digest):
+                  err(f"{where}: '{ref}' is not pinned by digest (name@sha256:<64 hex>)"); return
+              slash = name.rfind("/")
+              if name.rfind(":") > slash:
+                  name = name[:name.rfind(":")]
+              parts = name.split("/")
+              if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+                  parts = parts[1:]
+              ns = parts[-2] if len(parts) >= 2 else ""
+              if ns not in repos:
+                  err(f"{where}: '{ref}' is not a CSI image: its namespace '{ns}' is not one of {', '.join(sorted(repos))}"); return
+              # Verified as name@digest: a tag beside the digest is ignored by the pull, so by cosign too.
+              images.setdefault(f"{name}@{digest}", (repos[ns], where))
+              if froms:
+                  stage_imgs[froms - 1].add(digest)
+          def other(ref, where):
+              """--from= of COPY or RUN --mount: an earlier stage (name or index), or an image."""
+              if re.fullmatch(r"[0-9]+", ref):
+                  uses_stage(int(ref)); return
+              if ref.lower() in stages:
+                  uses_stage(stages.index(ref.lower())); return
+              if "$" in ref:
+                  err(f"{where}: '{ref}' uses a variable; base_verify can't tell a stage from an image"); return
+              base(ref, where)
+
+          gargs = {}
+          for ln, word, rest in instrs:
+              where = f"{path}:{ln}"
+              if word == "ARG" and not froms:
+                  try:
+                      toks = shlex.split(rest)
+                  except ValueError:
+                      err(f"{where}: cannot parse ARG"); continue
+                  for t in toks:
+                      k, eq, v = t.partition("=")
+                      gargs[k] = v if eq else ""
+              elif word == "FROM":
+                  froms += 1
+                  stage_imgs.append(set()); stage_deps.append(set())
+                  toks = rest.split()
+                  while toks and toks[0].startswith("--"):
+                      toks.pop(0)
+                  if len(toks) not in (1, 3) or (len(toks) == 3 and toks[1].upper() != "AS"):
+                      err(f"{where}: cannot parse FROM {rest}"); continue
+                  try:
+                      ref = expand(toks[0], where, gargs)
+                  except ValueError as e:
+                      err(str(e)); ref = None
+                  if ref is not None and ref.lower() in stages:
+                      uses_stage(stages.index(ref.lower()))
+                  elif ref is not None and ref != "scratch":
+                      base(ref, where)
+                  stages.append(toks[2].lower() if len(toks) == 3 else f"#{froms - 1}")
+              elif word in ("COPY", "RUN"):
+                  # Flags come first. Their names and --mount's keys are compared case-insensitively (BuildKit
+                  # lower-cases mount keys: FROM= mounts an image); a quoted or valueless --from/--mount fails.
+                  for t in rest.split():
+                      if not t.startswith("--"):
+                          break
+                      flag, eq, val = t.partition("=")
+                      flag = flag.lower()
+                      if (word, flag) not in (("COPY", "--from"), ("RUN", "--mount")):
+                          continue
+                      if not eq or not val or QUOTING.search(val):
+                          err(f"{where}: '{t[:100]}' is quoted or has no value; base_verify reads only a plain {flag}=…"); continue
+                      if flag == "--from":
+                          other(val, where)
+                      else:
+                          for kv in val.split(","):
+                              k, _, v = kv.partition("=")
+                              if k.strip().lower() == "from":
+                                  other(v, where)
+          if not froms:
+              err(f"{path}: no FROM instruction found")
+          done()
+          # The stages the final stage reaches, and so the bases BuildKit must pull.
+          reach, todo = set(), [froms - 1]
+          while todo:
+              i = todo.pop()
+              if i not in reach:
+                  reach.add(i); todo.extend(stage_deps[i])
+          required = set().union(*(stage_imgs[i] for i in reach)) if reach else set()
+          def verified(digests):
+              # The boundary checks after each build read these: the digests cosign verified, and the subset the
+              # final stage reaches, which BuildKit's provenance must record.
+              with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+                  o.write("verified=" + " ".join(sorted(digests)) + "\n")
+                  o.write("required=" + " ".join(sorted(required & set(digests))) + "\n")
+          if not images:
+              verified(set())
+              print("no base image to verify: every stage is FROM scratch or an earlier stage"); sys.exit(0)
+
+          # SBE's images are signed by cosign v2 (security-actions sign), in the LEGACY `.sig` tag layout;
+          # cosign v3.1.4 must be told to read it (the same flags as verify-signatures.yml).
+          LAYOUT = ["--new-bundle-format=false", "--experimental-oci11=false"]
+          for ref, (repo, where) in images.items():
+              p = subprocess.run(["cosign", "verify"] + LAYOUT + [
+                  "--certificate-identity-regexp", ident, "--certificate-oidc-issuer", issuer,
+                  "--certificate-github-workflow-repository", repo, ref],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              if p.returncode != 0:
+                  why = (p.stderr.strip().splitlines() or [""])[-1][:300]
+                  err(f"{where}: {ref} is not signed by SBE's docker-release for {repo}: {why}")
+              else:
+                  print(f"✓ {where}: {ref} signed by SBE's docker-release at a release tag, built from {repo}")
+          done()
+          verified({ref.rpartition("@")[2] for ref in images})
+          print(f"✓ all {len(images)} base image(s) verified")
+          PY
+
       - name: Build (load for testing)
         id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.cache.outputs.epoch }}
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile }}
-          load: true
           push: false
           pull: ${{ inputs.pull }}
-          tags: ${{ env.TEST_IMAGE }}
+          # Two outputs of ONE build (v0.13.2): the docker image every test below runs, and an OCI archive
+          # whose linux/arm64 manifest is "the tested manifest". The docker exporter's own digest is NOT
+          # reproducible (measured: two cold builds, two digests, neither the registry's); the OCI one is
+          # (two cold builds and a cold registry push: one manifest).
+          outputs: |
+            type=docker,name=${{ env.TEST_IMAGE }},rewrite-timestamp=true
+            type=oci,dest=${{ runner.temp }}/tested.oci.tar,rewrite-timestamp=true
           build-args: ${{ inputs.build_args }}
           platforms: linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
+
+      # ── THE BOUNDARY (ORCA's ruling on #39): what BuildKit PULLED, not what the walker read ──────────────────────
+      # The walker above is the early check: it stops plain cases before anything runs. This is the control. Every
+      # image in this build's own provenance (buildx's metadata, which carries `materials` even with attestations
+      # off, so nothing pushed or attested changes) must be a digest the walker sent to cosign and cosign verified.
+      # A parser difference nobody has written a fixture for still fails here, before anything is pushed. The
+      # same body runs after each push build (below, and in the push job): those builds pull again.
+      - name: Every image the test build pulled was verified (base_verify)
+        if: inputs.base_verify
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          VERIFIED: ${{ steps.base_verify.outputs.verified }}
+          REQUIRED: ${{ steps.base_verify.outputs.required }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          required = set(os.environ.get("REQUIRED", "").split())
+          if not required <= verified:
+              fail(f"the required set is not a subset of the verified set: '{os.environ.get('REQUIRED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          # THE REVERSE CHECK (PROOF on #39): every verified base the final image depends on must be in BuildKit's
+          # record. A provenance with no `materials` (or a partial one) otherwise passes as "0 images pulled".
+          # Bases of stages the final stage never reaches are skipped by BuildKit, so they are not required.
+          pulled = {"sha256:" + d.get("digest", {}).get("sha256", "") for d in images if isinstance(d.get("digest"), dict)}
+          for d in sorted(required - pulled):
+              bad += 1; print(f"::error title=base_verify::{d} was verified for a stage the final image uses, but BuildKit's provenance doesn't record pulling it: the record is incomplete, so nothing is trusted")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified, or verified bases are missing from its record: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
+      - name: The tested manifest
+        id: tested
+        env:
+          OCI: ${{ runner.temp }}/tested.oci.tar
+        run: |
+          set -euo pipefail
+          idx="$(tar -xOf "$OCI" index.json | jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else error("expected one manifest in index.json") end')"
+          [[ "$idx" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest in the OCI archive ('$idx')"; exit 1; }
+          m="$(tar -xOf "$OCI" "blobs/sha256/${idx#sha256:}" | jq -r --arg self "$idx" '
+            if .manifests then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest]
+            else [$self] end | if length == 1 then .[0] else error("expected one linux/arm64 manifest, found \(length)") end')"
+          [[ "$m" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no linux/arm64 manifest in the OCI archive ('$m')"; exit 1; }
+          echo "manifest=${m}" >> "$GITHUB_OUTPUT"
+          echo "tested linux/arm64 manifest: ${m}"
+          rm -f "$OCI"
 
       - name: Extract runtime version
         if: inputs.version_extract_command != ''
@@ -319,7 +750,7 @@ jobs:
 
       - name: Scan image
         if: inputs.trivy_scan
-        uses: sbe-devops/security-actions/.github/actions/scan@v0.4.1
+        uses: sbe-devops/security-actions/.github/actions/scan@v0.5.3
         with:
           image-ref: ${{ env.TEST_IMAGE }}
           severity: ${{ inputs.trivy_severity }}
@@ -330,6 +761,10 @@ jobs:
         uses: sbe-devops/security-actions/.github/actions/sbom@v0.4.1
         with:
           image-ref: ${{ env.TEST_IMAGE }}
+          # NEVER in the workspace (v0.13.2): the action's default, sbom.json in the build context, was
+          # copied by the push build's `COPY . .` (mcp-gateway, no .dockerignore), so the pushed image
+          # differed from the tested one. runner.temp is outside every build context.
+          output-file: ${{ runner.temp }}/sbom.cdx.json
 
       # Was an inline `curl` of the release binary — verified by nothing, invisible
       # to Renovate, and the same install duplicated across repos. Now a tier-3 SBE
@@ -390,31 +825,98 @@ jobs:
       - name: Push to ECR
         if: (inputs.push) && inputs.verify_command == ''
         id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.cache.outputs.epoch }}
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile }}
-          push: true
           # Both steps, not just the tested one. This is the build whose output ships;
           # if only the test build re-resolved, the PUSHED image could still carry a
           # stale base — the worse half of the same defect.
           pull: ${{ inputs.pull }}
-          tags: ${{ inputs.ecr_repository_url }}:${{ steps.final_tag.outputs.image_tag }}
+          # BY DIGEST, NO TAG (v0.13.2): the release tag is added only after the tested-manifest check,
+          # the signature and the attestation (`Tag the release`). A refused image is never tagged.
+          outputs: type=image,name=${{ inputs.ecr_repository_url }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
           build-args: ${{ inputs.build_args }}
           platforms: linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
 
-      # The push is a SECOND build. It equals the tested build only on a full cache hit with
-      # an unmoved base. Before anything is signed, check that the pushed linux/arm64
-      # manifest IS the one that was tested, scanned and verified: equal manifest digests
-      # mean the same config and layers. (buildx 0.30's metadata carries containerimage.digest
-      # and .descriptor, not a config digest: measured, #22.)
+      # The push is a SECOND build. Since v0.13.2 it is reproducible (SOURCE_DATE_EPOCH +
+      # rewrite-timestamp), so it equals the tested build even on a cache miss, as long as the base
+      # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
+      # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
+      # equal manifest digests mean the same config and layers.
+      # The push is a second build that pulls its bases again: the same boundary, before the tested-manifest check,
+      # the signature and the tag (the push is by digest, so a refusal leaves nothing tagged).
+      - name: Every image the push build pulled was verified (base_verify)
+        if: inputs.base_verify && inputs.push && inputs.verify_command == ''
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          VERIFIED: ${{ steps.base_verify.outputs.verified }}
+          REQUIRED: ${{ steps.base_verify.outputs.required }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          required = set(os.environ.get("REQUIRED", "").split())
+          if not required <= verified:
+              fail(f"the required set is not a subset of the verified set: '{os.environ.get('REQUIRED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          # THE REVERSE CHECK (PROOF on #39): every verified base the final image depends on must be in BuildKit's
+          # record. A provenance with no `materials` (or a partial one) otherwise passes as "0 images pulled".
+          # Bases of stages the final stage never reaches are skipped by BuildKit, so they are not required.
+          pulled = {"sha256:" + d.get("digest", {}).get("sha256", "") for d in images if isinstance(d.get("digest"), dict)}
+          for d in sorted(required - pulled):
+              bad += 1; print(f"::error title=base_verify::{d} was verified for a stage the final image uses, but BuildKit's provenance doesn't record pulling it: the record is incomplete, so nothing is trusted")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified, or verified bases are missing from its record: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
       - name: The pushed image is the tested image
+        id: pushed_manifest
         if: (inputs.push) && inputs.verify_command == ''
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
-          TESTED: ${{ fromJSON(steps.build.outputs.metadata)['containerimage.digest'] }}
+          TESTED: ${{ steps.tested.outputs.manifest }}
           PUSHED: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
@@ -427,10 +929,12 @@ jobs:
             if .manifests then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest]
             else [$self] end | if length == 1 then .[0] else error("expected one linux/arm64 manifest, found \(length)") end')"
           if [ "$child" != "$TESTED" ]; then
-            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved or a cache miss). Nothing was signed; re-cut the release."
+            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved, a cache miss, or the build context/workspace changed between builds). Nothing was signed or tagged: the release tag is still free, so re-run."
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
+          # Written only after the check: it is the tested manifest, never an unchecked one.
+          echo "manifest=${child}" >> "$GITHUB_OUTPUT"
 
       - name: Sign image
         if: (inputs.push && inputs.sign) && inputs.verify_command == ''
@@ -444,6 +948,48 @@ jobs:
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}
           sbom-file: ${{ steps.sbom.outputs.sbom-file }}
+
+      # The linux/arm64 image MANIFEST is what a runtime that refuses an index (AWS Lambda) runs, so it is
+      # signed and attested too, in this job, by the same identity as the index. A deploy gate then
+      # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
+      # binds nothing, because whoever sets the deployed digest can substitute another child).
+      # Only when the child is NOT the index: with provenance off the push is a bare manifest, already
+      # signed and attested above, and a second signature of the same digest re-pushes its `.sig`/`.att`
+      # tag, which an IMMUTABLE repository refuses (PROOF 🟡 on #33).
+      - name: Sign the arm64 image
+        if: (inputs.push && inputs.sign) && inputs.verify_command == '' && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+
+      - name: Attest SBOM on the arm64 image
+        if: (inputs.push && inputs.sbom) && inputs.verify_command == '' && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+          sbom-file: ${{ steps.sbom.outputs.sbom-file }}
+
+      # 🔑 The release TAG lands LAST (v0.13.2). The push is by digest, so until here the tag doesn't exist:
+      # a tested-manifest mismatch, or a failed signature or attestation, leaves nothing tagged, and a re-run
+      # can reuse the tag even on an immutable repository. (mcp-gateway v0.1.0: the old order tagged first,
+      # so the refused, unsigned image kept v0.1.0.) imagetools create with one index source copies it
+      # as-is, digest unchanged (measured, buildx 0.30.1), and the tag is read back before the job passes.
+      - name: Tag the release
+        if: (inputs.push) && inputs.verify_command == ''
+        env:
+          REPO_URL: ${{ inputs.ecr_repository_url }}
+          TAG: ${{ steps.final_tag.outputs.image_tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the push returned no sha256 digest ('$DIGEST')"; exit 1; }
+          docker buildx imagetools create --tag "${REPO_URL}:${TAG}" "${REPO_URL}@${DIGEST}"
+          got="$(docker buildx imagetools inspect "${REPO_URL}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
+          if [ "$got" != "$DIGEST" ]; then
+            echo "::error::${REPO_URL}:${TAG} resolves to '$got', not the tested and signed ${DIGEST}"
+            exit 1
+          fi
+          echo "✓ ${REPO_URL}:${TAG} -> ${DIGEST} (tested, signed, attested)"
 
       - name: Record the digest
         if: (inputs.push) && inputs.verify_command == ''
@@ -554,14 +1100,15 @@ jobs:
       contents: read
     outputs:
       image_digest: ${{ steps.push.outputs.digest }}
+      image_digest_arm64: ${{ steps.pushed_manifest.outputs.manifest }}
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@v6
 
       - name: Mint extra_repo token
         if: inputs.extra_repo != '' && inputs.extra_repo_app_client_id != ''
         id: extra_repo_token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ inputs.extra_repo_app_client_id }}
           private-key: ${{ secrets.extra_repo_app_private_key }}
@@ -569,7 +1116,7 @@ jobs:
 
       - name: Checkout extra repo
         if: inputs.extra_repo != ''
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@v6
         with:
           repository: ${{ inputs.extra_repo }}
           ref: ${{ inputs.extra_repo_ref }}
@@ -578,51 +1125,143 @@ jobs:
 
       - name: Configure AWS credentials (base image registry)
         if: inputs.base_image_role_arn != ''
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ inputs.base_image_role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
       - name: Login to base image ECR
         if: inputs.base_image_role_arn != ''
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ inputs.role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
       - name: Login to ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        uses: docker/setup-buildx-action@v4
+
+      # Each image gets its own build cache (v0.13.2). The mcp-gateway v0.1.0 release ran two docker-release
+      # calls at once (the gateway and its bridge) on the default scope: each overwrote the other's cache,
+      # the push build missed it, and the pushed image differed from the tested one. The scope is a hash of
+      # the repository, Dockerfile and context, so no caller-typed text reaches the cache flags.
+      #
+      # And every build is REPRODUCIBLE without the cache (v0.13.2, TOOLING's measurement, re-measured here):
+      # a cache miss re-runs steps, and new file mtimes and a new config `created` give a new manifest even
+      # for identical bytes. SOURCE_DATE_EPOCH (the checked-out commit's time, the same in both jobs) plus
+      # `rewrite-timestamp=true` on every image output makes two COLD builds give one manifest.
+      - name: Cache scope and build epoch
+        id: cache
+        env:
+          REPO_URL: ${{ inputs.ecr_repository_url }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.build_context }}
+        run: |
+          set -euo pipefail
+          h="$(printf '%s\n%s\n%s\n' "$REPO_URL" "$DOCKERFILE" "$CONTEXT" | sha256sum | cut -c1-16)"
+          echo "scope=docker-release-${h}" >> "$GITHUB_OUTPUT"
+          echo "build cache scope: docker-release-${h}"
+          epoch="$(git -C "$CONTEXT" log -1 --format=%ct)"
+          [[ "$epoch" =~ ^[0-9]{1,12}$ ]] || { echo "::error::no commit time for the build context ('$epoch')"; exit 1; }
+          echo "epoch=${epoch}" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH: ${epoch} ($(git -C "$CONTEXT" log -1 --format=%H))"
 
       - name: Push to ECR
         if: inputs.push
         id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.cache.outputs.epoch }}
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile }}
-          push: true
           # Both steps, not just the tested one. This is the build whose output ships;
           # if only the test build re-resolved, the PUSHED image could still carry a
           # stale base — the worse half of the same defect.
           pull: ${{ inputs.pull }}
-          tags: ${{ inputs.ecr_repository_url }}:${{ needs.build.outputs.image_tag }}
+          # BY DIGEST, NO TAG (v0.13.2): the release tag is added only after the tested-manifest check,
+          # the signature and the attestation (`Tag the release`). A refused image is never tagged.
+          outputs: type=image,name=${{ inputs.ecr_repository_url }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
           build-args: ${{ inputs.build_args }}
           platforms: linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ steps.cache.outputs.scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.cache.outputs.scope }}
 
-      # The push is a SECOND build. It equals the tested build only on a full cache hit with
-      # an unmoved base. Before anything is signed, check that the pushed linux/arm64
-      # manifest IS the one that was tested, scanned and verified: equal manifest digests
-      # mean the same config and layers. (buildx 0.30's metadata carries containerimage.digest
-      # and .descriptor, not a config digest: measured, #22.)
+      # The push is a SECOND build. Since v0.13.2 it is reproducible (SOURCE_DATE_EPOCH +
+      # rewrite-timestamp), so it equals the tested build even on a cache miss, as long as the base
+      # hasn't moved. Before anything is signed or tagged, check that the pushed linux/arm64 manifest
+      # IS the one that was tested, scanned and verified (read from the test build's OCI archive):
+      # equal manifest digests mean the same config and layers.
+      # The push is a second build that pulls its bases again: the same boundary, before the tested-manifest check,
+      # the signature and the tag (the push is by digest, so a refusal leaves nothing tagged).
+      - name: Every image the push build pulled was verified (base_verify)
+        if: inputs.base_verify
+        env:
+          METADATA: ${{ steps.push.outputs.metadata }}
+          VERIFIED: ${{ needs.build.outputs.base_verified }}
+          REQUIRED: ${{ needs.build.outputs.base_required }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, sys
+          def fail(m):
+              print(f"::error title=base_verify::{m}"); sys.exit(1)
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          verified = set(os.environ.get("VERIFIED", "").split())
+          if not all(DIGEST.fullmatch(d) for d in verified):
+              fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          required = set(os.environ.get("REQUIRED", "").split())
+          if not required <= verified:
+              fail(f"the required set is not a subset of the verified set: '{os.environ.get('REQUIRED', '')[:200]}'")
+          try:
+              meta = json.loads(os.environ.get("METADATA") or "")
+          except ValueError:
+              meta = None
+          prov = meta.get("buildx.build.provenance") if isinstance(meta, dict) else None
+          if not isinstance(prov, dict) or not prov:
+              fail("the build's metadata holds no provenance (buildx.build.provenance): no record of what BuildKit pulled, so nothing is trusted")
+          # BuildKit's own record of what it pulled. SLSA v0.2 (buildx's default): `materials`, left out when the
+          # build pulled nothing (FROM scratch). SLSA v1: buildDefinition.resolvedDependencies. Any other shape fails.
+          if prov.get("buildType") == "https://mobyproject.org/buildkit@v1":
+              deps = prov.get("materials", [])
+          elif isinstance(prov.get("buildDefinition"), dict) and str(prov["buildDefinition"].get("buildType", "")).startswith("https://github.com/moby/buildkit"):
+              deps = prov["buildDefinition"].get("resolvedDependencies", [])
+          else:
+              fail(f"the build's provenance has a shape base_verify doesn't know (buildType '{str(prov.get('buildType'))[:100]}'): nothing is trusted")
+          if not isinstance(deps, list) or not all(isinstance(d, dict) for d in deps):
+              fail("the build's provenance materials are not a list of entries")
+          bad = 0
+          images = [d for d in deps if str(d.get("uri", "")).startswith("pkg:docker/")]
+          for d in images:
+              sha = d.get("digest", {}).get("sha256", "") if isinstance(d.get("digest"), dict) else ""
+              got = "sha256:" + sha
+              if not DIGEST.fullmatch(got):
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} with no digest in its provenance")
+              elif got not in verified:
+                  bad += 1; print(f"::error title=base_verify::BuildKit pulled {d['uri'][:200]} ({got}), which base_verify never verified")
+              else:
+                  print(f"✓ pulled {d['uri'][:200]}: verified")
+          for d in deps:
+              if d not in images:
+                  print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          # THE REVERSE CHECK (PROOF on #39): every verified base the final image depends on must be in BuildKit's
+          # record. A provenance with no `materials` (or a partial one) otherwise passes as "0 images pulled".
+          # Bases of stages the final stage never reaches are skipped by BuildKit, so they are not required.
+          pulled = {"sha256:" + d.get("digest", {}).get("sha256", "") for d in images if isinstance(d.get("digest"), dict)}
+          for d in sorted(required - pulled):
+              bad += 1; print(f"::error title=base_verify::{d} was verified for a stage the final image uses, but BuildKit's provenance doesn't record pulling it: the record is incomplete, so nothing is trusted")
+          if bad:
+              fail(f"{bad} image(s) BuildKit pulled were not verified, or verified bases are missing from its record: nothing is signed, tagged or released")
+          print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
+          PY
+
       - name: The pushed image is the tested image
+        id: pushed_manifest
         if: inputs.push
         env:
           REPO_URL: ${{ inputs.ecr_repository_url }}
@@ -639,10 +1278,12 @@ jobs:
             if .manifests then [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest]
             else [$self] end | if length == 1 then .[0] else error("expected one linux/arm64 manifest, found \(length)") end')"
           if [ "$child" != "$TESTED" ]; then
-            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved or a cache miss). Nothing was signed; re-cut the release."
+            echo "::error::the pushed linux/arm64 manifest $child is NOT the tested one $TESTED: the second build differed (base moved, a cache miss, or the build context/workspace changed between builds). Nothing was signed or tagged: the release tag is still free, so re-run."
             exit 1
           fi
           echo "✓ pushed ${REPO_URL}@${PUSHED} carries the tested manifest $TESTED"
+          # Written only after the check: it is the tested manifest, never an unchecked one.
+          echo "manifest=${child}" >> "$GITHUB_OUTPUT"
 
       - name: Download the SBOM
         if: inputs.sbom
@@ -672,6 +1313,48 @@ jobs:
         with:
           image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.push.outputs.digest }}
           sbom-file: ${{ steps.sbom_file.outputs.path }}
+
+      # The linux/arm64 image MANIFEST is what a runtime that refuses an index (AWS Lambda) runs, so it is
+      # signed and attested too, in this job, by the same identity as the index. A deploy gate then
+      # verifies exactly the digest it deploys (PROOF on #33: verifying the index while deploying the child
+      # binds nothing, because whoever sets the deployed digest can substitute another child).
+      # Only when the child is NOT the index: with provenance off the push is a bare manifest, already
+      # signed and attested above, and a second signature of the same digest re-pushes its `.sig`/`.att`
+      # tag, which an IMMUTABLE repository refuses (PROOF 🟡 on #33).
+      - name: Sign the arm64 image
+        if: inputs.push && inputs.sign && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
+        uses: sbe-devops/security-actions/.github/actions/sign@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+
+      - name: Attest SBOM on the arm64 image
+        if: inputs.push && inputs.sbom && steps.pushed_manifest.outputs.manifest != steps.push.outputs.digest
+        uses: sbe-devops/security-actions/.github/actions/attest@v0.4.1
+        with:
+          image-ref: ${{ inputs.ecr_repository_url }}@${{ steps.pushed_manifest.outputs.manifest }}
+          sbom-file: ${{ steps.sbom_file.outputs.path }}
+
+      # 🔑 The release TAG lands LAST (v0.13.2). The push is by digest, so until here the tag doesn't exist:
+      # a tested-manifest mismatch, or a failed signature or attestation, leaves nothing tagged, and a re-run
+      # can reuse the tag even on an immutable repository. (mcp-gateway v0.1.0: the old order tagged first,
+      # so the refused, unsigned image kept v0.1.0.) imagetools create with one index source copies it
+      # as-is, digest unchanged (measured, buildx 0.30.1), and the tag is read back before the job passes.
+      - name: Tag the release
+        if: inputs.push
+        env:
+          REPO_URL: ${{ inputs.ecr_repository_url }}
+          TAG: ${{ needs.build.outputs.image_tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the push returned no sha256 digest ('$DIGEST')"; exit 1; }
+          docker buildx imagetools create --tag "${REPO_URL}:${TAG}" "${REPO_URL}@${DIGEST}"
+          got="$(docker buildx imagetools inspect "${REPO_URL}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
+          if [ "$got" != "$DIGEST" ]; then
+            echo "::error::${REPO_URL}:${TAG} resolves to '$got', not the tested and signed ${DIGEST}"
+            exit 1
+          fi
+          echo "✓ ${REPO_URL}:${TAG} -> ${DIGEST} (tested, signed, attested)"
 
       - name: Record the digest
         if: inputs.push
