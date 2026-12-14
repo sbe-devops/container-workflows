@@ -12,11 +12,17 @@ SBE ref that isn't an exact release tag.
 
 Self-test: `--self-test` runs the matcher on fixed good and bad lines, so a matcher that
 accepts everything fails here instead of passing CI.
+
+`--resolve`: also checks every third-party pin against its upstream. `git ls-remote` reads the tag
+named in the `# vX.Y.Z` comment, peels an annotated tag to its commit, and requires that commit to
+equal the pinned SHA. So a SHA with a plausible but wrong comment (or a SHA from a fork) fails.
+Needs network (public repos, no token). CE-2026-12-14-03.
 """
 from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)(.*)$")
@@ -50,6 +56,7 @@ def self_test() -> int:
         "        uses: actions/checkout@v6",
         "        uses: actions/checkout@main",
         "        uses: actions/checkout@d23441a",
+        "        uses: actions/checkout@d23441a # v6.1.0",
         "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
         "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # latest",
         "        uses: sbe-devops/security-actions/.github/actions/scan@v0",
@@ -69,12 +76,27 @@ def self_test() -> int:
     return 1 if wrong else 0
 
 
+def resolve(owner_repo: str, tag: str) -> str | None:
+    """The commit the tag names upstream, annotated tags peeled; None if the tag doesn't exist."""
+    try:
+        out = subprocess.run(["git", "ls-remote", "--tags", f"https://github.com/{owner_repo}.git",
+                              f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+                             capture_output=True, text=True, timeout=60, check=True).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        raise SystemExit(f"::error::git ls-remote {owner_repo} {tag} failed: {e}")
+    refs = dict((r, s) for s, r in (l.split("\t") for l in out.splitlines() if "\t" in l))
+    return refs.get(f"refs/tags/{tag}^{{}}") or refs.get(f"refs/tags/{tag}")
+
+
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
+    do_resolve = "--resolve" in argv
+    argv = [a for a in argv if a != "--resolve"]
     root = pathlib.Path(argv[0] if argv else ".")
     files = sorted(p for p in (root / ".github").rglob("*") if p.suffix in (".yml", ".yaml"))
     found = checked = 0
+    resolved: dict[tuple[str, str], str | None] = {}
     for f in files:
         for i, line in enumerate(f.read_text().splitlines(), 1):
             m = USES.match(line)
@@ -85,13 +107,25 @@ def main(argv: list[str]) -> int:
             if why:
                 found += 1
                 print(f"::error file={f.relative_to(root)},line={i}::{m.group(1)}: {why}")
+            elif do_resolve and THIRD.match(m.group(1)):
+                ref, sha = m.group(1).split("@")
+                owner_repo = "/".join(ref.split("/")[:2])
+                tag = VERSION_COMMENT.match(m.group(2)).group(0).split("#")[1].strip()
+                key = (owner_repo, tag)
+                if key not in resolved:
+                    resolved[key] = resolve(owner_repo, tag)
+                if resolved[key] != sha:
+                    found += 1
+                    print(f"::error file={f.relative_to(root)},line={i}::{m.group(1)}: the comment says {tag}, "
+                          f"but {owner_repo}'s {tag} is {resolved[key] or 'not a tag there'}")
     if checked == 0:
         print("::error::read no `uses:` at all; the scan is broken")
         return 1
     if found:
         print(f"{found} unpinned `uses:` of {checked}")
         return 1
-    print(f"✓ all {checked} `uses:` pinned ({len(files)} file(s))")
+    extra = f"; {len(resolved)} upstream tag(s) resolved, each equal to its pin" if do_resolve else ""
+    print(f"✓ all {checked} `uses:` pinned ({len(files)} file(s)){extra}")
     return 0
 
 

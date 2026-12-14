@@ -8,6 +8,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 
 ## [Unreleased]
 
+### Security
+
+- **Every third-party action is pinned by its full commit SHA**, with a `# vX.Y.Z` comment (CE-2026-12-14-03, the tj-actions/changed-files tag-hijack pattern). A tag can be moved to other code; a commit can't. `docker-release.yml`'s job holds a cross-account ECR push role and the signing step, and 9 of its `uses:` were floating tags.
+  - **28 refs pinned in 6 workflows, to the commit each floating major tag named on 12-14**, so no behaviour changes: `actions/checkout` v6.1.0 and v5.1.0, `aws-actions/configure-aws-credentials` v6.3.2, `aws-actions/amazon-ecr-login` v2.2.1, `docker/build-push-action` v7.4.0, `docker/setup-buildx-action` v4.4.1, `actions/create-github-app-token` v3.4.0.
+  - SBE's own `sbe-devops/*` actions stay on exact `vX.Y.Z` tags, which the org ruleset makes immutable.
+- **A CI check keeps it that way:** `tests/pins.py` refuses any `uses:` that can move: a floating tag, a branch, a short SHA, a SHA with no version comment, or an SBE ref that isn't an exact release tag.
+  - `--resolve` peels each pin's comment tag upstream and requires it to equal the pinned commit, so a wrong comment fails.
+  - `tests/pins.sh` has its fixtures; `tests/mutate-pins.sh` has 8 mutants.
+
 ### Changed
 
 - **`docker-release.yml`: the "pushed manifest is NOT the tested one" error now names the third cause,** "the build context/workspace changed between builds" (FB CE-2026-12-01-02 (2)). FB's api build context grew from 3.47 MB to 1.86 GB between the two builds, because scan@v0.4.1 (v0.13.2) cached Trivy in the workspace. The old text named only "base moved or a cache miss". scan@v0.5.3 (v0.13.3+) caches in `runner.temp`. Text only; no behavior change.
