@@ -4,7 +4,7 @@
 # shellcheck disable=SC2016  # each single-quoted string is a perl program
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-EXPECTED=13
+EXPECTED=14
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/pinsmut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -30,6 +30,7 @@ mutate "M5 a tag missing upstream is skipped"        's/if resolved\[key\] != sh
 mutate "M6 the annotated tag isn't peeled"           's/return refs\.get\(f"refs\/tags\/\{tag\}\^\{\{\}\}"\) or refs\.get\(f"refs\/tags\/\{tag\}"\)/return refs.get(f"refs\/tags\/{tag}")/'
 mutate "M7 a scan that reads nothing passes"         's/    if checked == 0:\n/    if False:\n/'
 mutate "M8 problems don't fail the run"              's/    if found:\n        print\(f"\{found\} problem/    if False:\n        print(f"{found} problem/'
+mutate "M14 a bare ./ (repo-root action) is refused"    's/re\.compile\(r"\^\\\.\/\\S\*\$"\)/re.compile(r"^\\.\/\\S+\$")/'
 # PROOF on f814f7e: `uses` is read as YAML, as GitHub reads it, and anything unreadable fails
 mutate "M9 the line regex only (PROOF's 5 spellings)" 's/        values: list = \[\]\n        uses_values\(doc, values\)/        values = [m.group(1) for l in text.splitlines() for m in [re.match(r"^\\s*(?:-\\s+)?uses:\\s*(\\S+)", l)] if m]/'
 mutate "M10 a file that doesn't parse is skipped"     's/            err\(f, None, f"does not parse as YAML[^\n]*\n            continue/            continue/'

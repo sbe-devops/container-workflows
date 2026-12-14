@@ -34,7 +34,7 @@ import sys
 import yaml
 
 OK = [
-    re.compile(r"^\./\S+$"),
+    re.compile(r"^\./\S*$"),   # `./` alone is valid: the action at the repo's root (single-action repos test themselves so)
     re.compile(r"^sbe-devops/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@v\d+\.\d+\.\d+$"),
 ]
 THIRD = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
@@ -79,6 +79,7 @@ def self_test() -> int:
     sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
     good = [
         ("./.github/actions/x", None),
+        ("./", None),
         ("sbe-devops/security-actions/.github/actions/scan@v0.4.1", None),
         ("sbe-devops/gh-setup-crane@v0.1.0", None),
         ("aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783", "v2.2.0"),
@@ -94,6 +95,8 @@ def self_test() -> int:
         ("sbe-devops/security-actions/.github/actions/scan@main", None),
         (f"sbe-devops/gh-setup-crane@{sha}", "v0.1.0"),
         ("docker://alpine:3", None),
+        (".", None),
+        ("../other/action", None),
     ]
     wrong = 0
     for (ref, c), want in [(g, False) for g in good] + [(b, True) for b in badl]:

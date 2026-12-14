@@ -98,8 +98,9 @@ fixture good "jobs:
     steps:
       - uses: actions/checkout@$V6 # v6.1.0
       - uses: sbe-devops/gh-setup-crane@v0.1.0
-      - uses: ./.github/actions/local"
-case_ "P1 a correct third-party pin, an SBE release tag and a local action pass --resolve" 0 "each equal to its pin" "$tmp/good" --resolve
+      - uses: ./.github/actions/local
+      - uses: ./"
+case_ "P1 a correct third-party pin, an SBE release tag, a local action and the repo-root action (./) pass --resolve" 0 "each equal to its pin" "$tmp/good" --resolve
 
 ECR=4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47   # aws-actions/amazon-ecr-login v2.2.1: an ANNOTATED tag (tag object 15fdc379)
 fixture annotated "jobs:
