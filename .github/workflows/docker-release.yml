@@ -199,6 +199,7 @@ jobs:
       tested_id: ${{ steps.save.outputs.image_id }}
       tested_tar_sha256: ${{ steps.save.outputs.sha256 }}
       base_verified: ${{ steps.base_verify.outputs.verified }}
+      base_required: ${{ steps.base_verify.outputs.required }}
     steps:
       # 🔴 CALLER INPUTS ARE DATA. Every value reaches a script through env: and is quoted,
       # never pasted into run: with an expression (tests/no-expr-in-run.py fails the build if
@@ -483,6 +484,14 @@ jobs:
 
           DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
           images, stages, froms = {}, [], 0
+          # Per stage: the images it pulls and the earlier stages it uses (FROM <stage>, COPY --from, --mount from=).
+          # The bases of the stages the FINAL stage reaches are `required`: BuildKit skips the others (measured: a
+          # base only in an unused stage is never resolved, so it's not in the provenance), and the boundary checks
+          # that every required base IS in the provenance (PROOF's reverse check on #39).
+          stage_imgs, stage_deps = [], []
+          def uses_stage(i):
+              if froms and 0 <= i < froms - 1:
+                  stage_deps[froms - 1].add(i)
           def base(ref, where):
               """A reference the build pulls as an image: pinned, from a mapped CSI repository."""
               if not re.match(r"[A-Za-z0-9]", ref):
@@ -501,10 +510,14 @@ jobs:
                   err(f"{where}: '{ref}' is not a CSI image: its namespace '{ns}' is not one of {', '.join(sorted(repos))}"); return
               # Verified as name@digest: a tag beside the digest is ignored by the pull, so by cosign too.
               images.setdefault(f"{name}@{digest}", (repos[ns], where))
+              if froms:
+                  stage_imgs[froms - 1].add(digest)
           def other(ref, where):
               """--from= of COPY or RUN --mount: an earlier stage (name or index), or an image."""
-              if re.fullmatch(r"[0-9]+", ref) or ref.lower() in stages:
-                  return
+              if re.fullmatch(r"[0-9]+", ref):
+                  uses_stage(int(ref)); return
+              if ref.lower() in stages:
+                  uses_stage(stages.index(ref.lower())); return
               if "$" in ref:
                   err(f"{where}: '{ref}' uses a variable; base_verify can't tell a stage from an image"); return
               base(ref, where)
@@ -522,6 +535,7 @@ jobs:
                       gargs[k] = v if eq else ""
               elif word == "FROM":
                   froms += 1
+                  stage_imgs.append(set()); stage_deps.append(set())
                   toks = rest.split()
                   while toks and toks[0].startswith("--"):
                       toks.pop(0)
@@ -531,7 +545,9 @@ jobs:
                       ref = expand(toks[0], where, gargs)
                   except ValueError as e:
                       err(str(e)); ref = None
-                  if ref is not None and ref.lower() not in stages and ref != "scratch":
+                  if ref is not None and ref.lower() in stages:
+                      uses_stage(stages.index(ref.lower()))
+                  elif ref is not None and ref != "scratch":
                       base(ref, where)
                   stages.append(toks[2].lower() if len(toks) == 3 else f"#{froms - 1}")
               elif word in ("COPY", "RUN"):
@@ -556,10 +572,19 @@ jobs:
           if not froms:
               err(f"{path}: no FROM instruction found")
           done()
+          # The stages the final stage reaches, and so the bases BuildKit must pull.
+          reach, todo = set(), [froms - 1]
+          while todo:
+              i = todo.pop()
+              if i not in reach:
+                  reach.add(i); todo.extend(stage_deps[i])
+          required = set().union(*(stage_imgs[i] for i in reach)) if reach else set()
           def verified(digests):
-              # The boundary checks after each build read this: the digests cosign verified, nothing else.
+              # The boundary checks after each build read these: the digests cosign verified, and the subset the
+              # final stage reaches, which BuildKit's provenance must record.
               with open(os.environ["GITHUB_OUTPUT"], "a") as o:
                   o.write("verified=" + " ".join(sorted(digests)) + "\n")
+                  o.write("required=" + " ".join(sorted(required & set(digests))) + "\n")
           if not images:
               verified(set())
               print("no base image to verify: every stage is FROM scratch or an earlier stage"); sys.exit(0)
@@ -615,6 +640,7 @@ jobs:
         env:
           METADATA: ${{ steps.build.outputs.metadata }}
           VERIFIED: ${{ steps.base_verify.outputs.verified }}
+          REQUIRED: ${{ steps.base_verify.outputs.required }}
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -625,6 +651,9 @@ jobs:
           verified = set(os.environ.get("VERIFIED", "").split())
           if not all(DIGEST.fullmatch(d) for d in verified):
               fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          required = set(os.environ.get("REQUIRED", "").split())
+          if not required <= verified:
+              fail(f"the required set is not a subset of the verified set: '{os.environ.get('REQUIRED', '')[:200]}'")
           try:
               meta = json.loads(os.environ.get("METADATA") or "")
           except ValueError:
@@ -656,8 +685,14 @@ jobs:
           for d in deps:
               if d not in images:
                   print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          # THE REVERSE CHECK (PROOF on #39): every verified base the final image depends on must be in BuildKit's
+          # record. A provenance with no `materials` (or a partial one) otherwise passes as "0 images pulled".
+          # Bases of stages the final stage never reaches are skipped by BuildKit, so they are not required.
+          pulled = {"sha256:" + d.get("digest", {}).get("sha256", "") for d in images if isinstance(d.get("digest"), dict)}
+          for d in sorted(required - pulled):
+              bad += 1; print(f"::error title=base_verify::{d} was verified for a stage the final image uses, but BuildKit's provenance doesn't record pulling it: the record is incomplete, so nothing is trusted")
           if bad:
-              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+              fail(f"{bad} image(s) BuildKit pulled were not verified, or verified bases are missing from its record: nothing is signed, tagged or released")
           print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
           PY
 
@@ -820,6 +855,7 @@ jobs:
         env:
           METADATA: ${{ steps.push.outputs.metadata }}
           VERIFIED: ${{ steps.base_verify.outputs.verified }}
+          REQUIRED: ${{ steps.base_verify.outputs.required }}
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -830,6 +866,9 @@ jobs:
           verified = set(os.environ.get("VERIFIED", "").split())
           if not all(DIGEST.fullmatch(d) for d in verified):
               fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          required = set(os.environ.get("REQUIRED", "").split())
+          if not required <= verified:
+              fail(f"the required set is not a subset of the verified set: '{os.environ.get('REQUIRED', '')[:200]}'")
           try:
               meta = json.loads(os.environ.get("METADATA") or "")
           except ValueError:
@@ -861,8 +900,14 @@ jobs:
           for d in deps:
               if d not in images:
                   print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          # THE REVERSE CHECK (PROOF on #39): every verified base the final image depends on must be in BuildKit's
+          # record. A provenance with no `materials` (or a partial one) otherwise passes as "0 images pulled".
+          # Bases of stages the final stage never reaches are skipped by BuildKit, so they are not required.
+          pulled = {"sha256:" + d.get("digest", {}).get("sha256", "") for d in images if isinstance(d.get("digest"), dict)}
+          for d in sorted(required - pulled):
+              bad += 1; print(f"::error title=base_verify::{d} was verified for a stage the final image uses, but BuildKit's provenance doesn't record pulling it: the record is incomplete, so nothing is trusted")
           if bad:
-              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+              fail(f"{bad} image(s) BuildKit pulled were not verified, or verified bases are missing from its record: nothing is signed, tagged or released")
           print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
           PY
 
@@ -1159,6 +1204,7 @@ jobs:
         env:
           METADATA: ${{ steps.push.outputs.metadata }}
           VERIFIED: ${{ needs.build.outputs.base_verified }}
+          REQUIRED: ${{ needs.build.outputs.base_required }}
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -1169,6 +1215,9 @@ jobs:
           verified = set(os.environ.get("VERIFIED", "").split())
           if not all(DIGEST.fullmatch(d) for d in verified):
               fail(f"the verified set is not a list of digests: '{os.environ.get('VERIFIED', '')[:200]}'")
+          required = set(os.environ.get("REQUIRED", "").split())
+          if not required <= verified:
+              fail(f"the required set is not a subset of the verified set: '{os.environ.get('REQUIRED', '')[:200]}'")
           try:
               meta = json.loads(os.environ.get("METADATA") or "")
           except ValueError:
@@ -1200,8 +1249,14 @@ jobs:
           for d in deps:
               if d not in images:
                   print(f"(not an image, not checked here: {str(d.get('uri'))[:200]})")
+          # THE REVERSE CHECK (PROOF on #39): every verified base the final image depends on must be in BuildKit's
+          # record. A provenance with no `materials` (or a partial one) otherwise passes as "0 images pulled".
+          # Bases of stages the final stage never reaches are skipped by BuildKit, so they are not required.
+          pulled = {"sha256:" + d.get("digest", {}).get("sha256", "") for d in images if isinstance(d.get("digest"), dict)}
+          for d in sorted(required - pulled):
+              bad += 1; print(f"::error title=base_verify::{d} was verified for a stage the final image uses, but BuildKit's provenance doesn't record pulling it: the record is incomplete, so nothing is trusted")
           if bad:
-              fail(f"{bad} image(s) BuildKit pulled were not verified: nothing is signed, tagged or released")
+              fail(f"{bad} image(s) BuildKit pulled were not verified, or verified bases are missing from its record: nothing is signed, tagged or released")
           print(f"✓ BuildKit pulled {len(images)} image(s), every one verified by base_verify")
           PY
 

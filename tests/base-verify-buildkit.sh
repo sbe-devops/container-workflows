@@ -17,6 +17,7 @@
 # and python3 with PyYAML.
 #
 # env: REGISTRY (host:port, default localhost:5000), BUILDER (a docker-container buildx builder that reaches it).
+# shellcheck disable=SC2015  # `cond && ok … || bad …`: ok and bad only print and count, they never fail
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wf="${1:-$here/../.github/workflows/docker-release.yml}"
@@ -57,6 +58,18 @@ assert len(m)==1, m; print(m[0])')" || { echo "no arm64 manifest in $src"; exit 
 BASE_REPO="$REG/sbe-prd/csi-golang/golang1-26"
 docker buildx imagetools create --tag "$BASE_REPO:bk" "${src%@*}@$child" >/dev/null || exit 2
 BASE="$BASE_REPO@$child"
+# INFRA's 🟡 on #39: CSI consumers pin the multi-arch INDEX digest (the signed one), not the arm64 child. A real
+# two-platform index, built HERE from the arm64 child above and a tiny linux/amd64 image built locally, so nothing
+# more is fetched upstream (copying the whole upstream index fetched every platform, and public ECR rate-limited the
+# runner: CI on #40, `toomanyrequests`). BuildKit on this arm64 runner resolves the index to the arm64 child.
+actx="$tmp/amd64ctx"; mkdir -p "$actx"; echo amd64 > "$actx/p"; printf 'FROM scratch\nCOPY p /p\n' > "$actx/Dockerfile"
+docker buildx build "${builder[@]}" --platform linux/amd64 --provenance=false -q \
+  --output "type=image,name=$BASE_REPO:amd64,push=true" "$actx" >/dev/null || exit 2
+amd="$(docker buildx imagetools inspect --raw "$BASE_REPO:amd64" | python3 -c 'import hashlib,sys; print("sha256:" + hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+docker buildx imagetools create --tag "$BASE_REPO:idx" "$BASE_REPO@$child" "$BASE_REPO@$amd" >/dev/null || exit 2
+idx="$(docker buildx imagetools inspect --raw "$BASE_REPO:idx" | python3 -c 'import hashlib,sys,json; b=sys.stdin.buffer.read(); m=json.loads(b); assert len(m["manifests"]) == 2, m; print("sha256:" + hashlib.sha256(b).hexdigest())')" || exit 2
+BASE_IDX="$BASE_REPO@$idx"
+echo "index $BASE_IDX (linux/arm64 $child, linux/amd64 $amd)"
 ctx="$tmp/evilctx"; mkdir -p "$ctx"; echo UNVERIFIED-IMAGE-CONTENT > "$ctx/marker"
 printf 'FROM scratch\nCOPY marker /marker\n' > "$ctx/Dockerfile"
 docker buildx build "${builder[@]}" --platform linux/arm64 --provenance=false -q \
@@ -68,7 +81,7 @@ echo "base $BASE, unverified $EVIL"
 fixture() {
   local kind="$1" name="$2" c="$tmp/f"
   rm -rf "$c"; mkdir -p "$c"
-  printf '%s\n' "$3" | sed -e "s#@BASE@#$BASE#g" -e "s#@EVIL@#$EVIL#g" > "$c/Dockerfile"
+  printf '%s\n' "$3" | sed -e "s#@BASE_IDX@#$BASE_IDX#g" -e "s#@BASE@#$BASE#g" -e "s#@EVIL@#$EVIL#g" > "$c/Dockerfile"
   : > "$c/verified"; : > "$c/ghout"
   (cd "$c" && PATH="$tmp/bin:$PATH" VERIFIED_LOG="$c/verified" GITHUB_OUTPUT="$c/ghout" DOCKERFILE=Dockerfile BUILD_ARGS="" \
      IDENTITY_REGEXP="$(pol IDENTITY_REGEXP)" ISSUER="$(pol ISSUER)" REPOSITORIES="$(pol REPOSITORIES)" \
@@ -119,9 +132,10 @@ PY
   local meta brc_own=-1 brc_forced
   meta="$(cat "$c/meta.json")"
   if [ "$rc" -eq 0 ]; then
-    (VERIFIED="$(sed -n 's/^verified=//p' "$c/ghout")" METADATA="$meta" bash "$tmp/boundary.sh") > "$c/b_own" 2>&1; brc_own=$?
+    (VERIFIED="$(sed -n 's/^verified=//p' "$c/ghout")" REQUIRED="$(sed -n 's/^required=//p' "$c/ghout")" \
+       METADATA="$meta" bash "$tmp/boundary.sh") > "$c/b_own" 2>&1; brc_own=$?
   fi
-  (VERIFIED="$base_d" METADATA="$meta" bash "$tmp/boundary.sh") > "$c/b_forced" 2>&1; brc_forced=$?
+  (VERIFIED="$base_d ${BASE_IDX##*@}" METADATA="$meta" bash "$tmp/boundary.sh") > "$c/b_forced" 2>&1; brc_forced=$?
   if [ "$kind" = good ] && [ "$brc_own" -ne 0 ]; then
     bad "$name" "the boundary refused a good build: $(grep -m1 '::error' "$c/b_own" | cut -c1-300)"; return
   fi
@@ -141,6 +155,18 @@ fixture good "G2 two stages, COPY --from a stage" "FROM @BASE@ AS b
 RUN echo hi > /o
 FROM @BASE@
 COPY --from=b /o /o"
+fixture good "G4 a base pinned by its multi-arch INDEX digest (how CSI consumers pin; INFRA on #39)" "FROM @BASE_IDX@
+RUN true"
+grep -qF "${BASE_IDX##*@}" "$tmp/f/pulled" && ok "G4 BuildKit's record holds the INDEX digest itself, so the verified set and the reverse check match it" \
+  || bad "G4 index digest" "the provenance records $(tr '\n' ' ' < "$tmp/f/pulled"), not the index ${BASE_IDX##*@}"
+fixture good "G5 an unused stage: its base isn't pulled, and the reverse check doesn't require it" "FROM @BASE_IDX@ AS unused
+RUN echo never
+FROM @BASE@ AS used
+RUN echo hi > /o
+FROM scratch
+COPY --from=used /o /o"
+! grep -qF "${BASE_IDX##*@}" "$tmp/f/pulled" && ok "G5 the unused stage's base is not in BuildKit's record (measured), yet the boundary passes" \
+  || bad "G5" "the unused stage's base was pulled after all: $(tr '\n' ' ' < "$tmp/f/pulled")"
 fixture good "G3 a heredoc whose body names an image (not pulled)" "FROM @BASE@
 RUN <<EOF
 echo FROM @EVIL@

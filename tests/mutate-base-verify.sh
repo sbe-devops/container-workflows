@@ -6,7 +6,7 @@
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 wf="$here/../.github/workflows/docker-release.yml"
-EXPECTED=48
+EXPECTED=54
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/bvermut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -48,7 +48,7 @@ mutate "P5  an ARG with no value passes as empty"           's/                 
 mutate "P6  heredoc bodies are parsed as instructions"      's/for strip_tabs, delim in heredocs\(word, rest, f"\{path\}:\{start\}"\):/for strip_tabs, delim in []:/'
 mutate "P7  comment lines inside a continuation are kept"   's/if buf and \(not raw\.strip\(\) or re\.match\(r"\\s\*#", raw\)\):/if False:/'
 mutate "P8  stage names are not recorded"                   's/stages\.append\(toks\[2\]\.lower\(\) if len\(toks\) == 3 else f"#\{froms - 1\}"\)/stages.append("#")/'
-mutate "P9  COPY --from a non-stage is skipped"             's/if re\.fullmatch\(r"\[0-9\]\+", ref\) or ref\.lower\(\) in stages:/if "\@" not in ref or ref.lower() in stages:/'
+mutate "P9  COPY --from a non-stage is skipped"             's/(can.t tell a stage from an image"\); return\n)              base\(ref, where\)/$1              return/'
 mutate "P10 COPY --from is never checked"                   's/if flag == "--from":\n(\s*)other\(val, where\)/if flag == "--from":\n$1pass/'
 mutate "P11 RUN --mount from= is never checked"             's/if k\.strip\(\)\.lower\(\) == "from":\n(\s*)other\(v, where\)/if k.strip().lower() == "from":\n$1pass/'
 # PROOF's 🔁 on 437d8f3: read only what BuildKit reads the same way, refuse the rest
@@ -76,6 +76,13 @@ mutate "BD5 a malformed verified set is used anyway"         's/if not all\(DIGE
 mutate "BD6 unverified images don't fail the job"           's/          if bad:\n              fail\(/          if False:\n              fail(/g'
 mutate "WB1 the push job's boundary never runs"              's/(      - name: Every image the push build pulled was verified \(base_verify\)\n        if: )inputs\.base_verify\n(        env:\n          METADATA: \$\{\{ steps\.push\.outputs\.metadata \}\}\n          VERIFIED: \$\{\{ needs\.build)/$1false\n$2/'
 mutate "WB2 the test-build boundary reads another build"     's/(test build pulled was verified \(base_verify\)\n        if: inputs\.base_verify\n        env:\n          METADATA: \$\{\{ steps\.)build(\.outputs\.metadata)/$1push$2/'
+# PROOF's reverse check and the required set (follow-up to #39)
+mutate "RV1 the reverse check never fails"                   's/for d in sorted\(required - pulled\):/for d in []:/g'
+mutate "RV2 a required digest need not be verified"          's/if not required <= verified:/if False:/g'
+mutate "RQ1 required = every verified base (no reachability)" 's/required = set\(\)\.union\(\*\(stage_imgs\[i\] for i in reach\)\) if reach else set\(\)/required = set().union(*stage_imgs) if stage_imgs else set()/'
+mutate "RQ2 stage edges are not recorded"                     's/                  stage_deps\[froms - 1\]\.add\(i\)/                  pass/'
+mutate "RQ3 the walker hands the boundary no required set"   's/o\.write\("required=" \+ " "\.join\(sorted\(required & set\(digests\)\)\) \+ "\\n"\)/o.write("required=\\n")/'
+mutate "WB3 the push job's boundary gets no required set"    's/          REQUIRED: \$\{\{ needs\.build\.outputs\.base_required \}\}\n//'
 # The binary and the wiring
 mutate "C1  any cosign binary is accepted"                  's/\[ "\$got" = "\$want" \] \|\| \{ echo "::error::cosign hashes to \$got, not v3\.1\.4.s \$want"; exit 1; \}\n(\s*cosign version 2>&1 \| grep -E .\^GitVersion:. \|\| true\n\n\s*# The policy is CONSTANT)/true\n$1/'
 mutate "W1  the check runs before the primary ECR login"    's/(      - name: Login to ECR\n        uses: aws-actions\/amazon-ecr-login\@v2\n\n)(.*?)(      - name: Build \(load for testing\)\n)/$2$1$3/s'
