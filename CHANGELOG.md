@@ -13,7 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [s
 - **Every third-party action is pinned by its full commit SHA**, with a `# vX.Y.Z` comment (CE-2026-12-14-03, the tj-actions/changed-files tag-hijack pattern). A tag can be moved to other code; a commit can't. `docker-release.yml`'s job holds a cross-account ECR push role and the signing step, and 9 of its `uses:` were floating tags.
   - **28 refs pinned in 6 workflows, to the commit each floating major tag named on 12-14**, so no behaviour changes: `actions/checkout` v6.1.0 and v5.1.0, `aws-actions/configure-aws-credentials` v6.3.2, `aws-actions/amazon-ecr-login` v2.2.1, `docker/build-push-action` v7.4.0, `docker/setup-buildx-action` v4.4.1, `actions/create-github-app-token` v3.4.0.
   - SBE's own `sbe-devops/*` actions stay on exact `vX.Y.Z` tags, which the org ruleset makes immutable.
-- **A CI check keeps it that way:** `tests/pins.py` refuses any `uses:` that can move: a floating tag, a branch, a short SHA, a SHA with no version comment, or an SBE ref that isn't an exact release tag.
+- **A CI check keeps it that way:** `tests/pins.py` reads every `uses` as GitHub does (`yaml.safe_load`, every mapping: steps, reusable-workflow jobs, composite actions, any YAML spelling) and refuses any that can move: a floating tag, a branch, a short SHA, a SHA with no version comment, or an SBE ref that isn't an exact release tag. A file that doesn't parse, a non-string `uses`, or a value it can't find on a source line fails. A weekly `pins-weekly.yml` re-runs `--resolve`.
   - `--resolve` peels each pin's comment tag upstream and requires it to equal the pinned commit, so a wrong comment fails.
   - `tests/pins.sh` has its fixtures; `tests/mutate-pins.sh` has 8 mutants.
 

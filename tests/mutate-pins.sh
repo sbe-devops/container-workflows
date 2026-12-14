@@ -4,7 +4,7 @@
 # shellcheck disable=SC2016  # each single-quoted string is a perl program
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-EXPECTED=8
+EXPECTED=13
 killed=0 survived=0 defects=0
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/pinsmut.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -23,13 +23,19 @@ mutate() { # mutate <name> <perl -0 program>
 }
 
 mutate "M1 a short SHA counts as pinned"            's/\@\[0-9a-f\]\{40\}\$"\)/\@[0-9a-f]{7,40}\$")/'
-mutate "M2 a SHA needs no version comment"           's/return None if VERSION_COMMENT\.match\(rest\) else "a SHA pin needs a `# vX\.Y\.Z` comment"/return None/'
+mutate "M2 a SHA needs no version comment"           's/return None if comment else "a SHA pin needs a `# vX\.Y\.Z` comment"/return None/'
 mutate "M3 any SBE ref is fine (no exact tag)"       's/\@v\\d\+\\\.\\d\+\\\.\\d\+\$"\),\n\]/\@\\S+\$"),\n]/'
 mutate "M4 --resolve never compares"                 's/if resolved\[key\] != sha:/if False:/'
 mutate "M5 a tag missing upstream is skipped"        's/if resolved\[key\] != sha:/if resolved[key] is not None and resolved[key] != sha:/'
 mutate "M6 the annotated tag isn't peeled"           's/return refs\.get\(f"refs\/tags\/\{tag\}\^\{\{\}\}"\) or refs\.get\(f"refs\/tags\/\{tag\}"\)/return refs.get(f"refs\/tags\/{tag}")/'
 mutate "M7 a scan that reads nothing passes"         's/    if checked == 0:\n/    if False:\n/'
-mutate "M8 unpinned uses: don't fail the run"        's/    if found:\n        print\(f"\{found\} unpinned/    if False:\n        print(f"{found} unpinned/'
+mutate "M8 problems don't fail the run"              's/    if found:\n        print\(f"\{found\} problem/    if False:\n        print(f"{found} problem/'
+# PROOF on f814f7e: `uses` is read as YAML, as GitHub reads it, and anything unreadable fails
+mutate "M9 the line regex only (PROOF's 5 spellings)" 's/        values: list = \[\]\n        uses_values\(doc, values\)/        values = [m.group(1) for l in text.splitlines() for m in [re.match(r"^\\s*(?:-\\s+)?uses:\\s*(\\S+)", l)] if m]/'
+mutate "M10 a file that doesn't parse is skipped"     's/            err\(f, None, f"does not parse as YAML[^\n]*\n            continue/            continue/'
+mutate "M11 a non-string uses is ignored"             's/            if not isinstance\(ref, str\):\n                err\(f, None, f"a `uses` that isn.t a plain string[^\n]*\n                continue/            if not isinstance(ref, str):\n                continue/'
+mutate "M12 a value on no line is skipped"            's/                err\(f, None, f"\{ref\}: this `uses` value appears on no source line[^\n]*\n[^\n]*\n                continue/                continue/'
+mutate "M13 composite action.yml files aren't scanned" 's/    found \|= \{p for p in root\.rglob\("action\.y\*ml"\)[^\n]*\n//'
 
 ran=$((killed + survived + defects))
 printf '\nran %s, killed %s, survived %s, harness defects %s\n' "$ran" "$killed" "$survived" "$defects"

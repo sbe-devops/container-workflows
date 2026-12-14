@@ -27,8 +27,8 @@ case_() {
 fixture() { mkdir -p "$tmp/$1/.github/workflows"; printf '%s\n' "$2" > "$tmp/$1/.github/workflows/x.yml"; }
 
 V6=d23441a48e516b6c34aea4fa41551a30e30af803   # actions/checkout v6.1.0 (git ls-remote, peeled)
-case_ "S1 the matcher's self-test" 0 "lines decided as expected" --self-test
-case_ "R1 this repo: every uses: pinned" 0 "uses:\` pinned" "$here/.."
+case_ "S1 the decision's self-test" 0 "decided as expected" --self-test
+case_ "R1 this repo: every uses pinned" 0 "uses\` pinned" "$here/.."
 case_ "R2 this repo: every third-party pin equals its comment's tag upstream (--resolve)" 0 "each equal to its pin" "$here/.." --resolve
 
 fixture float "jobs:
@@ -58,7 +58,41 @@ fixture short "jobs:
       - uses: actions/checkout@d23441a # v6.1.0"
 case_ "F6 a SHORT SHA, even with a version comment, is refused" 1 "not pinned to a commit" "$tmp/short"
 mkdir -p "$tmp/empty/.github/workflows"; printf 'on: push\n' > "$tmp/empty/.github/workflows/x.yml"
-case_ "F5 a tree with no uses: at all is broken, not clean" 1 "read no \`uses:\` at all" "$tmp/empty"
+case_ "F5 a tree with no uses at all is broken, not clean" 1 "read no \`uses\` at all" "$tmp/empty"
+# PROOF on f814f7e: five valid YAML spellings of a floating `uses` that a line regex missed. Each must be refused.
+for sp in 'flow|      - { uses: tj-actions/changed-files@v45 }' \
+          'flow2|      - {name: x, uses: tj-actions/changed-files@v45}' \
+          'dq|      - "uses": tj-actions/changed-files@v45' \
+          'space|      - uses : tj-actions/changed-files@v45' \
+          'sq|      - '"'"'uses'"'"': tj-actions/changed-files@v45'; do
+  n="${sp%%|*}"; l="${sp#*|}"
+  fixture "sp-$n" "jobs:
+  a:
+    steps:
+      - uses: actions/checkout@$V6 # v6.1.0
+$l"
+  case_ "B-$n a floating uses written as: ${l#      - }" 1 "tj-actions/changed-files@v45: not pinned" "$tmp/sp-$n"
+done
+fixture reusable "jobs:
+  a:
+    uses: some-org/workflows/.github/workflows/x.yml@v1"
+case_ "B-reusable a reusable-workflow job (jobs.<id>.uses) is checked too" 1 "x.yml@v1: not pinned" "$tmp/reusable"
+mkdir -p "$tmp/composite"; printf 'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v6\n' > "$tmp/composite/action.yml"
+mkdir -p "$tmp/composite/.github/workflows"; printf 'jobs:\n  a:\n    steps:\n      - uses: ./\n' > "$tmp/composite/.github/workflows/x.yml"
+case_ "B-composite a composite action's runs.steps[*].uses (action.yml at the root) is checked" 1 "actions/checkout@v6: not pinned" "$tmp/composite"
+fixture broken "jobs:
+  a: [unclosed"
+case_ "B-unparseable a file that doesn't parse fails, not skipped" 1 "does not parse as YAML" "$tmp/broken"
+fixture notstr "jobs:
+  a:
+    steps:
+      - uses: [actions/checkout@v6]"
+case_ "B-notstring a uses that isn't a plain string" 1 "isn't a plain string" "$tmp/notstr"
+fixture escaped "jobs:
+  a:
+    steps:
+      - uses: \"actions/checkout\\x40$V6\" # v6.1.0"
+case_ "B-escaped a uses value that appears on no source line (escaped) is refused" 1 "appears on no source line" "$tmp/escaped"
 fixture good "jobs:
   a:
     steps:

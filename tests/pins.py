@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tests/pins.py — every `uses:` in .github/ is pinned to something that cannot move.
+"""tests/pins.py — every `uses:` in this repo is pinned to something that cannot move.
 
 Allowed:
   ./local/path                                   this repo, at the caller's commit
@@ -7,16 +7,22 @@ Allowed:
                                                  `org-release-tags-immutable` forbids moving
   <owner>/<repo>[/path]@<40 hex> # vX.Y.Z        anyone else's, by commit, with the version named
 
-Refused: a floating tag (`@v6`), a branch, a short SHA, a SHA with no version comment, and an
-SBE ref that isn't an exact release tag.
+Refused: a floating tag (`@v6`), a branch, a short SHA, a SHA with no version comment, an SBE ref that
+isn't an exact release tag, `docker://`, and a `uses` that isn't a plain string.
 
-Self-test: `--self-test` runs the matcher on fixed good and bad lines, so a matcher that
-accepts everything fails here instead of passing CI.
+HOW `uses` IS FOUND (PROOF on #27): the way GitHub reads it. Each workflow and each composite action
+(`.github/**/*.y?ml`, and any `action.y?ml` in the repo) is parsed with `yaml.safe_load`, and EVERY mapping is
+walked for a `uses` key, so `jobs.<id>.uses`, `steps[*].uses` and a composite's `runs.steps[*].uses` are all
+seen, in any spelling YAML allows (flow mappings, quoted keys, a space before the colon). A line regex missed
+five such spellings. The source lines are used only to find a pin's `# vX.Y.Z` comment, and a `uses` value
+that appears on no line (an alias, a block scalar, an escaped string) fails rather than being guessed at.
+A file that doesn't parse fails. A tree with no `uses` at all fails.
 
-`--resolve`: also checks every third-party pin against its upstream. `git ls-remote` reads the tag
-named in the `# vX.Y.Z` comment, peels an annotated tag to its commit, and requires that commit to
-equal the pinned SHA. So a SHA with a plausible but wrong comment (or a SHA from a fork) fails.
-Needs network (public repos, no token). CE-2026-12-14-03.
+`--resolve`: also checks every third-party pin against its upstream. `git ls-remote` reads the tag named in
+the `# vX.Y.Z` comment, peels an annotated tag to its commit, and requires that commit to equal the pinned
+SHA. Needs network (public repos, no token). CE-2026-12-14-03.
+
+`--self-test`: the decision on fixed good and bad (value, comment) pairs, so a permissive rule fails here.
 """
 from __future__ import annotations
 
@@ -25,54 +31,77 @@ import re
 import subprocess
 import sys
 
-USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)(.*)$")
+import yaml
+
 OK = [
     re.compile(r"^\./\S+$"),
     re.compile(r"^sbe-devops/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@v\d+\.\d+\.\d+$"),
 ]
 THIRD = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
-VERSION_COMMENT = re.compile(r"^\s+#\s+v\d+\.\d+\.\d+\b")
+VERSION = re.compile(r"#\s+(v\d+\.\d+\.\d+)\b")
 
 
-def bad(ref: str, rest: str) -> str | None:
+def bad(ref: str, comment: str | None) -> str | None:
+    """Why `ref` (with the version comment found on its line, if any) is not pinned; None if it is."""
     if any(p.match(ref) for p in OK):
         return None
     if THIRD.match(ref):
         if ref.startswith("sbe-devops/"):
             return "SBE's own actions pin an exact release tag, not a SHA"
-        return None if VERSION_COMMENT.match(rest) else "a SHA pin needs a `# vX.Y.Z` comment"
+        return None if comment else "a SHA pin needs a `# vX.Y.Z` comment"
     return "not pinned to a commit (third-party) or an exact release tag (sbe-devops)"
 
 
+def uses_values(node, found: list) -> None:
+    """Every value of a `uses` key in any mapping, at any depth (as GitHub reads the file)."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "uses":
+                found.append(v)
+            uses_values(v, found)
+    elif isinstance(node, list):
+        for v in node:
+            uses_values(v, found)
+
+
+def comment_for(ref: str, lines: list[str]) -> tuple[int | None, str | None]:
+    """The first line holding `ref` as a whole token, and the `# vX.Y.Z` after it on that line."""
+    tok = re.compile(r"(?<![\w./@-])" + re.escape(ref) + r"(?![\w./@-])")
+    for i, line in enumerate(lines, 1):
+        m = tok.search(line)
+        if m:
+            v = VERSION.search(line[m.end():])
+            return i, (v.group(1) if v else None)
+    return None, None
+
+
 def self_test() -> int:
+    sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
     good = [
-        "      - uses: ./.github/actions/x",
-        "        uses: sbe-devops/security-actions/.github/actions/scan@v0.4.1",
-        "        uses: sbe-devops/gh-setup-crane@v0.1.0",
-        "        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0",
-        "      - uses: release-drafter/release-drafter/autolabeler@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0",
+        ("./.github/actions/x", None),
+        ("sbe-devops/security-actions/.github/actions/scan@v0.4.1", None),
+        ("sbe-devops/gh-setup-crane@v0.1.0", None),
+        ("aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783", "v2.2.0"),
+        ("release-drafter/release-drafter/autolabeler@d1a19e60e81a7e650d00a7de9277f87e439117ea", "v7.11.0"),
     ]
     badl = [
-        "        uses: actions/checkout@v6",
-        "        uses: actions/checkout@main",
-        "        uses: actions/checkout@d23441a",
-        "        uses: actions/checkout@d23441a # v6.1.0",
-        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
-        "        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # latest",
-        "        uses: sbe-devops/security-actions/.github/actions/scan@v0",
-        "        uses: sbe-devops/security-actions/.github/actions/scan@main",
-        "        uses: sbe-devops/gh-setup-crane@d23441a48e516b6c34aea4fa41551a30e30af803 # v0.1.0",
-        "        uses: docker://alpine:3",
+        ("actions/checkout@v6", None),
+        ("actions/checkout@main", None),
+        ("actions/checkout@d23441a", None),
+        ("actions/checkout@d23441a", "v6.1.0"),
+        (f"actions/checkout@{sha}", None),
+        ("sbe-devops/security-actions/.github/actions/scan@v0", None),
+        ("sbe-devops/security-actions/.github/actions/scan@main", None),
+        (f"sbe-devops/gh-setup-crane@{sha}", "v0.1.0"),
+        ("docker://alpine:3", None),
     ]
     wrong = 0
-    for line, want in [(g, False) for g in good] + [(b, True) for b in badl]:
-        m = USES.match(line)
-        got = m is not None and bad(m.group(1), m.group(2)) is not None
-        if got != want:
+    for (ref, c), want in [(g, False) for g in good] + [(b, True) for b in badl]:
+        if (bad(ref, c) is not None) != want:
             wrong += 1
-            print(f"🔴 self-test: {'accepted' if want else 'refused'} {line.strip()}")
+            print(f"🔴 self-test: {'accepted' if want else 'refused'} {ref} (comment {c})")
     n = len(good) + len(badl)
-    print(f"pins self-test: {n - wrong}/{n} lines decided as expected")
+    print(f"pins self-test: {n - wrong}/{n} decided as expected")
     return 1 if wrong else 0
 
 
@@ -88,44 +117,68 @@ def resolve(owner_repo: str, tag: str) -> str | None:
     return refs.get(f"refs/tags/{tag}^{{}}") or refs.get(f"refs/tags/{tag}")
 
 
+def files_of(root: pathlib.Path) -> list[pathlib.Path]:
+    found = {p for p in (root / ".github").rglob("*") if p.suffix in (".yml", ".yaml") and p.is_file()}
+    found |= {p for p in root.rglob("action.y*ml") if ".git" not in p.parts and p.is_file()}
+    return sorted(found)
+
+
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     do_resolve = "--resolve" in argv
     argv = [a for a in argv if a != "--resolve"]
     root = pathlib.Path(argv[0] if argv else ".")
-    files = sorted(p for p in (root / ".github").rglob("*") if p.suffix in (".yml", ".yaml"))
+    files = files_of(root)
     found = checked = 0
     resolved: dict[tuple[str, str], str | None] = {}
+
+    def err(f: pathlib.Path, line: int | None, msg: str) -> None:
+        nonlocal found
+        found += 1
+        loc = f"file={f.relative_to(root)}" + (f",line={line}" if line else "")
+        print(f"::error {loc}::{msg}")
+
     for f in files:
-        for i, line in enumerate(f.read_text().splitlines(), 1):
-            m = USES.match(line)
-            if not m:
-                continue
+        text = f.read_text()
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            err(f, None, f"does not parse as YAML, so its `uses` can't be checked: {str(e).splitlines()[0]}")
+            continue
+        values: list = []
+        uses_values(doc, values)
+        lines = text.splitlines()
+        for ref in values:
             checked += 1
-            why = bad(m.group(1), m.group(2))
+            if not isinstance(ref, str):
+                err(f, None, f"a `uses` that isn't a plain string ({type(ref).__name__}): refused")
+                continue
+            line, comment = comment_for(ref, lines)
+            if line is None:
+                err(f, None, f"{ref}: this `uses` value appears on no source line (an alias, block scalar or "
+                             f"escaped string?), so its pin can't be read: write it plainly")
+                continue
+            why = bad(ref, comment)
             if why:
-                found += 1
-                print(f"::error file={f.relative_to(root)},line={i}::{m.group(1)}: {why}")
-            elif do_resolve and THIRD.match(m.group(1)):
-                ref, sha = m.group(1).split("@")
-                owner_repo = "/".join(ref.split("/")[:2])
-                tag = VERSION_COMMENT.match(m.group(2)).group(0).split("#")[1].strip()
-                key = (owner_repo, tag)
+                err(f, line, f"{ref}: {why}")
+            elif do_resolve and THIRD.match(ref):
+                owner_repo = "/".join(ref.split("@")[0].split("/")[:2])
+                sha = ref.split("@")[1]
+                key = (owner_repo, comment)
                 if key not in resolved:
-                    resolved[key] = resolve(owner_repo, tag)
+                    resolved[key] = resolve(owner_repo, comment)
                 if resolved[key] != sha:
-                    found += 1
-                    print(f"::error file={f.relative_to(root)},line={i}::{m.group(1)}: the comment says {tag}, "
-                          f"but {owner_repo}'s {tag} is {resolved[key] or 'not a tag there'}")
+                    err(f, line, f"{ref}: the comment says {comment}, but {owner_repo}'s {comment} is "
+                                 f"{resolved[key] or 'not a tag there'}")
     if checked == 0:
-        print("::error::read no `uses:` at all; the scan is broken")
+        print("::error::read no `uses` at all; the scan is broken")
         return 1
     if found:
-        print(f"{found} unpinned `uses:` of {checked}")
+        print(f"{found} problem(s) in {checked} `uses`")
         return 1
     extra = f"; {len(resolved)} upstream tag(s) resolved, each equal to its pin" if do_resolve else ""
-    print(f"✓ all {checked} `uses:` pinned ({len(files)} file(s)){extra}")
+    print(f"✓ all {checked} `uses` pinned ({len(files)} file(s)){extra}")
     return 0
 
 
