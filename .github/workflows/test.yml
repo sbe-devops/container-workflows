@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # A syntax error in an embedded `run:` block is invisible until the step
       # executes — which, for a workflow_call-only repo, means invisible until a
@@ -76,7 +76,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # THE REGRESSION TEST. cert-issue.yml shipped defaulting to certbot's
       # /etc/letsencrypt, /var/lib/letsencrypt and /var/log/letsencrypt — all
@@ -414,7 +414,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: tests/verify-signatures.sh
@@ -527,10 +527,28 @@ jobs:
           UNSIGNED: ${{ steps.push.outputs.unsigned }}
         run: bash tests/base-verify-canary.sh
 
+  # Every third-party action pinned by commit SHA (CE-2026-12-14-03, the tj-actions/changed-files tag hijack): a
+  # tag can be moved to malicious code, a commit cannot. tests/pins.py refuses anything that can move; --resolve
+  # checks each pin IS its comment's tag upstream (annotated tags peeled). Then its fixtures and mutants.
+  pins:
+    name: every action pinned (by SHA, or an exact SBE release tag)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/pins.sh
+        run: bash tests/pins.sh
+      - name: tests/mutate-pins.sh
+        run: bash tests/mutate-pins.sh
+
   gate:
     name: gate
     if: always()
-    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, mirror-origin, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64, child-sign-guard, base-verify, base-verify-canary, base-verify-buildkit]
+    needs: [shell, certbot, verify-isolation, verify-canary-old-layout, verify-canary-verify-layout, no-expr-in-run, mirror-origin, input-injection, workflow-lint, verify-signatures, arm64-digest, sign-arm64, child-sign-guard, base-verify, base-verify-canary, base-verify-buildkit, pins]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:

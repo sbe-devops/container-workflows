@@ -85,7 +85,7 @@ mutate "RQ3 the walker hands the boundary no required set"   's/o\.write\("requi
 mutate "WB3 the push job's boundary gets no required set"    's/          REQUIRED: \$\{\{ needs\.build\.outputs\.base_required \}\}\n//'
 # The binary and the wiring
 mutate "C1  any cosign binary is accepted"                  's/\[ "\$got" = "\$want" \] \|\| \{ echo "::error::cosign hashes to \$got, not v3\.1\.4.s \$want"; exit 1; \}\n(\s*cosign version 2>&1 \| grep -E .\^GitVersion:. \|\| true\n\n\s*# The policy is CONSTANT)/true\n$1/'
-mutate "W1  the check runs before the primary ECR login"    's/(      - name: Login to ECR\n        uses: aws-actions\/amazon-ecr-login\@v2\n\n)(.*?)(      - name: Build \(load for testing\)\n)/$2$1$3/s'
+mutate "W1  the check runs before the primary ECR login"    's/(      - name: Login to ECR\n        uses: aws-actions\/amazon-ecr-login\@[0-9a-f]{40} # v[0-9.]+\n\n)(.*?)(      - name: Build \(load for testing\)\n)/$2$1$3/s'
 mutate "W2  the build runs before the check"                's/(      # ── base_verify: .*?)(      - name: Build \(load for testing\)\n.*?)(      - name: The tested manifest\n)/$2$1$3/s'
 
 ran=$((killed + survived + defects))
