@@ -371,7 +371,7 @@ jobs:
   # runner, with the same step ids; tests/arm64-digest.py A6 holds the probe's `if` equal to docker-release's.
   child-sign-guard:
     name: "the arm64 sign is skipped when the child is the index (${{ matrix.want }})"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions: {}
     strategy:
